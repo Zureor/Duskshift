@@ -1,12 +1,16 @@
 //! Tray process: hidden window, notify icon, reconcile loop. Sleeps in GetMessageW between events.
 
-use crate::schedule::{self, Theme};
-use crate::settings::{self, Settings};
+use crate::menu::{self, Cmd, SunInfo};
+use crate::schedule::{self, Rules, SunDay, Theme};
+use crate::settings::{self, Mode, Settings};
 use crate::switch;
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Duration, Local, Timelike};
+use windows::Win32::Graphics::Dwm::{DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
@@ -86,6 +90,7 @@ pub fn run() {
         STATE.with(|s| *s.borrow_mut() = Some(st));
         with_state(|st| {
             add_icon(st, hwnd);
+            register_hotkey(st, hwnd);
             reconcile(st, hwnd);
         });
 
@@ -107,6 +112,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => {}
         },
         WM_APP_SHOW_MENU => show_menu(hwnd),
+        WM_MEASUREITEM => {
+            menu::measure(unsafe { &mut *(lp.0 as *mut MEASUREITEMSTRUCT) });
+            return LRESULT(1);
+        }
+        WM_DRAWITEM => {
+            menu::draw(unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) });
+            return LRESULT(1);
+        }
+        // Menu windows: ask DWM for Win11 rounded corners (owner-drawn menus can lose them).
+        WM_ENTERIDLE if wp.0 as u32 == MSGF_MENU => {
+            let pref = DWMWCP_ROUND;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    HWND(lp.0 as _), DWMWA_WINDOW_CORNER_PREFERENCE, (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                    size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
+            }
+        }
+        WM_HOTKEY => {
+            with_state(|st| manual_toggle(st, hwnd));
+        }
         WM_APP_TOGGLE => {
             with_state(|st| manual_toggle(st, hwnd));
         }
@@ -194,6 +220,7 @@ pub fn manual_toggle(st: &mut State, hwnd: HWND) {
 fn reload(st: &mut State, hwnd: HWND) {
     st.settings = settings::load(&settings::default_path()).0;
     let _ = settings::set_autostart(st.settings.start_with_windows);
+    register_hotkey(st, hwnd);
     reconcile(st, hwnd);
 }
 
@@ -234,20 +261,91 @@ fn sync_wallpaper(st: &mut State) {
 
 fn show_menu(hwnd: HWND) {
     // The menu loop runs with the state *not* borrowed, so timers and broadcasts still get through.
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Exit"));
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        if cmd == 1 {
-            exit(hwnd);
+    let Some(model) = with_state(|st| menu_model(st)) else { return };
+    match menu::show(&model, hwnd) {
+        Some(Cmd::Exit) => exit(hwnd),
+        Some(cmd) => {
+            with_state(|st| handle(st, hwnd, cmd));
         }
+        None => {}
     }
     switch::trim_working_set();
+}
+
+fn menu_model(st: &State) -> menu::Model {
+    let s = &st.settings;
+    let sun = match st.settings.rules() {
+        Some(Rules::Sun { lat, lon, sunrise_offset_min, sunset_offset_min }) => {
+            Some(match schedule::sun_day(lat, lon, Local::now().date_naive(), &Local) {
+                SunDay::Normal { rise, set } => SunInfo::Times(
+                    (rise + Duration::minutes(sunrise_offset_min as i64)).time(),
+                    (set + Duration::minutes(sunset_offset_min as i64)).time(),
+                ),
+                SunDay::PolarDay => SunInfo::AllDay(Theme::Light),
+                SunDay::PolarNight => SunInfo::AllDay(Theme::Dark),
+            })
+        }
+        _ => None,
+    };
+    menu::Model {
+        theme: st.last_theme.0,
+        mode: s.mode,
+        light_at: s.light_at,
+        dark_at: s.dark_at,
+        sun,
+        sun_needs_location: s.mode == Mode::Sun && s.rules().is_none(),
+        wallpaper: s.wallpaper.enabled,
+        rainmeter: None,
+        hotkey_hint: s.hotkey.enabled.then(|| s.hotkey.combo.clone()),
+    }
+}
+
+fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
+    let set_mode = |st: &mut State, mode: Mode| {
+        st.settings.mode = mode;
+        st.override_ = None; // picking a mode means "follow it now"
+    };
+    match cmd {
+        Cmd::Toggle => return manual_toggle(st, hwnd),
+        Cmd::Settings => return open_settings(hwnd),
+        Cmd::Exit => return,
+        Cmd::ModeSun => set_mode(st, Mode::Sun),
+        Cmd::ModeSchedule => set_mode(st, Mode::Schedule),
+        Cmd::ModeManual => set_mode(st, Mode::Manual),
+        Cmd::LightAt(i) => st.settings.light_at = menu::light_steps()[i],
+        Cmd::DarkAt(i) => st.settings.dark_at = menu::dark_steps()[i],
+        Cmd::Wallpaper => st.settings.wallpaper.enabled = !st.settings.wallpaper.enabled,
+        Cmd::Rainmeter => st.settings.rainmeter.enabled = !st.settings.rainmeter.enabled,
+    }
+    let _ = settings::save(&settings::default_path(), &st.settings);
+    reconcile(st, hwnd);
+    if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
+        open_settings(hwnd); // Sun mode needs a location first
+    }
+}
+
+/// Spawns `duskshift.exe --settings` and lets it take the foreground.
+fn open_settings(_hwnd: HWND) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if let Ok(child) = std::process::Command::new(exe).arg("--settings").spawn() {
+        unsafe {
+            let _ = AllowSetForegroundWindow(child.id());
+        }
+    }
+}
+
+fn register_hotkey(st: &mut State, hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), 1);
+    }
+    st.hotkey_failed = false;
+    if !st.settings.hotkey.enabled {
+        return;
+    }
+    st.hotkey_failed = match settings::parse_combo(&st.settings.hotkey.combo) {
+        Some((mods, vk)) => unsafe { RegisterHotKey(Some(hwnd), 1, HOT_KEY_MODIFIERS(mods), vk).is_err() },
+        None => true,
+    };
 }
 
 fn exit(hwnd: HWND) {

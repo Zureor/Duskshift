@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod menu;
 mod schedule;
 mod settings;
 mod switch;
