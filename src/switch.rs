@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW,
     SystemParametersInfoW, WM_SETTINGCHANGE,
 };
 use windows::core::{PCWSTR, w};
@@ -74,6 +74,19 @@ pub fn apply_wallpaper(path: &Path) -> Result<(), WallpaperError> {
         )
     }
     .map_err(WallpaperError::Api)
+}
+
+/// The wallpaper path Windows currently reports, if any.
+pub fn current_wallpaper() -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 260];
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER, buf.len() as u32, Some(buf.as_mut_ptr().cast()), Default::default(),
+        )
+        .ok()?;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]).into())
 }
 
 pub fn trim_working_set() {
