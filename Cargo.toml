@@ -1,0 +1,18 @@
+[package]
+name = "duskshift"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sunrise = "=3.0.0"
+
+[dev-dependencies]
+chrono-tz = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
