@@ -248,6 +248,7 @@ fn apply(st: &mut State, theme: Theme) {
 fn sync_wallpaper(st: &mut State) {
     let wp = &st.settings.wallpaper;
     if !wp.enabled {
+        st.last_wallpaper = None; // turning it back on re-applies, even with the same file
         return;
     }
     let Some(path) = (if st.last_theme.0 == Theme::Light { &wp.light } else { &wp.dark }).clone() else { return };

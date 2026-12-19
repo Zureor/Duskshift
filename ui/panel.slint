@@ -1,0 +1,337 @@
+import { Button, Switch, LineEdit, SpinBox, Palette, ScrollView } from "std-widgets.slint";
+
+global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> card: dark ? #2b2b2b : #fbfbfb;
+    out property <color> card-border: dark ? #1d1d1d : #e5e5e5;
+    out property <color> text: dark ? #ffffff : #1b1b1b;
+    out property <color> text2: dark ? #c5c5c5 : #5d5d5d;
+    out property <color> danger: dark ? #ff99a4 : #c42b1c;
+}
+
+component Glyph inherits Text {
+    font-family: "Segoe Fluent Icons";
+    font-size: 16px;
+    color: Theme.text;
+    vertical-alignment: center;
+}
+
+component Card inherits Rectangle {
+    border-radius: 6px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 10px;
+        @children
+    }
+}
+
+component CardHeader inherits HorizontalLayout {
+    in property <string> glyph;
+    in property <string> title;
+    in property <string> subtitle;
+    spacing: 12px;
+    Glyph { text: root.glyph; }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.title; font-size: 14px; color: Theme.text; }
+        if root.subtitle != "": Text { text: root.subtitle; font-size: 12px; color: Theme.text2; }
+    }
+    @children
+}
+
+component Segment inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> current;
+    callback picked();
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for item[i] in root.items: Rectangle {
+            border-radius: 3px;
+            background: i == root.current ? Palette.accent-background : (ta.has-hover ? Theme.card-border : transparent);
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: item;
+                    font-size: 12px;
+                    color: i == root.current ? Palette.accent-foreground : Theme.text;
+                }
+            }
+            ta := TouchArea {
+                clicked => {
+                    root.current = i;
+                    root.picked();
+                }
+            }
+        }
+    }
+}
+
+component ErrorText inherits Text {
+    font-size: 12px;
+    color: Theme.danger;
+    wrap: word-wrap;
+}
+
+export component Panel inherits Window {
+    title: "DuskShift settings";
+    no-frame: true;
+    always-on-top: true;
+    width: 360px;
+    in property <length> max-h: 2000px;
+    out property <length> content-h: col.preferred-height;
+    height: min(col.preferred-height, root.max-h);
+    background: Theme.dark ? #202020 : #f3f3f3;
+    default-font-family: "Segoe UI Variable Text";
+    forward-focus: keys;
+
+    in-out property <bool> shown: false;
+    in property <string> status;
+    in property <bool> tray-running;
+    in property <bool> tray-dark;
+    in-out property <int> mode;
+    in-out property <string> light-at;
+    in-out property <string> dark-at;
+    in property <string> time-error;
+    in-out property <string> lat;
+    in-out property <string> lon;
+    in property <string> location-error;
+    in property <string> sun-line;
+    in property <bool> detecting;
+    in-out property <int> sunrise-off;
+    in-out property <int> sunset-off;
+    in-out property <bool> wallpaper-on;
+    in property <image> light-thumb;
+    in property <image> dark-thumb;
+    in property <string> light-name;
+    in property <string> dark-name;
+    in-out property <bool> hotkey-on;
+    in property <string> hotkey;
+    in property <string> hotkey-error;
+    in-out property <bool> capturing;
+    in-out property <bool> autostart;
+    in property <string> version;
+
+    callback changed();
+    callback switch-now();
+    callback detect();
+    callback browse(bool /* dark */);
+    callback close-panel();
+    callback key(string, bool, bool, bool, bool); // text, ctrl, alt, shift, meta
+    callback open-file();
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (root.capturing) {
+                    root.capturing = false;
+                    keys.focus();
+                } else {
+                    root.close-panel();
+                }
+                return accept;
+            }
+            reject
+        }
+
+        // Outside the layout so it takes no space; gets focus while recording a shortcut.
+        capture := FocusScope {
+            width: 0px;
+            height: 0px;
+            key-pressed(e) => {
+                if (!root.capturing || e.text == Key.Escape) { return reject; }
+                root.key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                accept
+            }
+        }
+
+        content := Rectangle {
+            y: root.shown ? 0 : 16px;
+            opacity: root.shown ? 1 : 0;
+            animate y, opacity { duration: 167ms; easing: ease-out; }
+
+            ScrollView {
+            content-width: root.width;
+            content-height: col.preferred-height;
+            col := VerticalLayout {
+                width: root.width;
+                padding: 12px;
+                spacing: 4px;
+
+                // Header
+                HorizontalLayout {
+                    padding-bottom: 4px;
+                    spacing: 8px;
+                    Glyph { text: root.tray-dark ? "\u{E708}" : "\u{E706}"; }
+                    Text { text: "DuskShift"; font-size: 14px; font-weight: 600; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 4px;
+                        background: x-ta.has-hover ? Theme.card-border : transparent;
+                        Glyph { text: "\u{E8BB}"; font-size: 10px; }
+                        x-ta := TouchArea { clicked => { root.close-panel(); } }
+                    }
+                }
+                HorizontalLayout {
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    Text { text: root.status; font-size: 12px; color: Theme.text2; vertical-alignment: center; horizontal-stretch: 1; }
+                    Button { text: "Switch now"; primary: true; enabled: root.tray-running; clicked => { root.switch-now(); } }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E823}";
+                        title: "Mode";
+                        Segment {
+                            items: ["Sun", "Schedule", "Manual"];
+                            current <=> root.mode;
+                            picked => { root.changed(); }
+                        }
+                    }
+                }
+
+                if root.mode == 1: Card {
+                    CardHeader {
+                        glyph: "\u{E706}";
+                        title: "Light at";
+                        LineEdit {
+                            width: 80px;
+                            text <=> root.light-at;
+                            placeholder-text: "07:00";
+                            edited => { root.changed(); }
+                        }
+                    }
+                    CardHeader {
+                        glyph: "\u{E708}";
+                        title: "Dark at";
+                        LineEdit {
+                            width: 80px;
+                            text <=> root.dark-at;
+                            placeholder-text: "19:00";
+                            edited => { root.changed(); }
+                        }
+                    }
+                    if root.time-error != "": ErrorText { text: root.time-error; }
+                }
+
+                if root.mode == 0: Card {
+                    CardHeader {
+                        glyph: "\u{E707}";
+                        title: "Location";
+                        subtitle: root.sun-line;
+                        Button {
+                            text: root.detecting ? "Detecting\u{2026}" : "Detect location";
+                            enabled: !root.detecting;
+                            clicked => { root.detect(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Lat"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
+                        LineEdit { text <=> root.lat; placeholder-text: "23.81"; edited => { root.changed(); } }
+                        Text { text: "Lon"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
+                        LineEdit { text <=> root.lon; placeholder-text: "90.41"; edited => { root.changed(); } }
+                    }
+                    if root.location-error != "": ErrorText { text: root.location-error; }
+                }
+
+                if root.mode == 0: Card {
+                    CardHeader {
+                        glyph: "\u{E823}";
+                        title: "Offsets";
+                        subtitle: "Minutes after sunrise and sunset";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Sunrise"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
+                        SpinBox { minimum: -120; maximum: 120; value <=> root.sunrise-off; edited => { root.changed(); } }
+                        Text { text: "Sunset"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
+                        SpinBox { minimum: -120; maximum: 120; value <=> root.sunset-off; edited => { root.changed(); } }
+                    }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E91B}";
+                        title: "Change wallpaper";
+                        subtitle: "One image for each theme";
+                        Switch { checked <=> root.wallpaper-on; toggled => { root.changed(); } }
+                    }
+                    if root.wallpaper-on: HorizontalLayout {
+                        spacing: 12px;
+                        for slot in [
+                            { dark: false, label: "Light", img: root.light-thumb, name: root.light-name },
+                            { dark: true, label: "Dark", img: root.dark-thumb, name: root.dark-name },
+                        ]: VerticalLayout {
+                            spacing: 4px;
+                            Rectangle {
+                                width: 120px;
+                                height: 68px;
+                                border-radius: 4px;
+                                clip: true;
+                                background: Theme.card-border;
+                                Image { width: parent.width; height: parent.height; source: slot.img; image-fit: cover; }
+                                if slot.name == "": Text { text: "No image"; color: Theme.text2; font-size: 12px; }
+                            }
+                            Button { text: "Browse " + slot.label.to-lowercase() + "\u{2026}"; clicked => { root.browse(slot.dark); } }
+                        }
+                    }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E765}";
+                        title: "Global hotkey";
+                        subtitle: root.capturing ? "Press a shortcut\u{2026}" : root.hotkey;
+                        Button {
+                            text: root.capturing ? "Cancel" : "Change";
+                            clicked => {
+                                root.capturing = !root.capturing;
+                                if (root.capturing) { capture.focus(); } else { keys.focus(); }
+                            }
+                        }
+                        Switch { checked <=> root.hotkey-on; toggled => { root.changed(); } }
+                    }
+                    if root.hotkey-error != "": ErrorText { text: root.hotkey-error; }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E7E8}";
+                        title: "Start with Windows";
+                        Switch { checked <=> root.autostart; toggled => { root.changed(); } }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-top: 8px;
+                    spacing: 4px;
+                    Text { text: "v" + root.version + " \u{b7}"; font-size: 12px; color: Theme.text2; }
+                    Text {
+                        text: "Open settings file";
+                        font-size: 12px;
+                        color: Palette.accent-background;
+                        TouchArea { mouse-cursor: pointer; clicked => { root.open-file(); } }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            }
+        }
+    }
+}
