@@ -1,0 +1,632 @@
+//! Tray process: hidden window, notify icon, reconcile loop. Sleeps in GetMessageW between events.
+
+use crate::menu::{self, Cmd, SunInfo};
+use crate::schedule::{self, Rules, SunDay, Theme};
+use crate::settings::{self, Mode, Settings};
+use crate::switch;
+use chrono::{DateTime, Duration, Local, Timelike};
+use windows::Win32::Graphics::Dwm::{DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+pub const WM_APP_SHOW_MENU: u32 = WM_APP + 1;
+pub const WM_APP_RELOAD: u32 = WM_APP + 2;
+pub const WM_APP_GET_STATE: u32 = WM_APP + 3;
+pub const WM_APP_TOGGLE: u32 = WM_APP + 4;
+pub const WM_APP_TRAY: u32 = WM_APP + 5;
+/// Internal: re-run reconcile (queued when a power/timer/clock event arrived while busy).
+pub const WM_APP_RECONCILE: u32 = WM_APP + 6;
+pub const CLASS: PCWSTR = w!("DuskShiftTray");
+const TIMER_SWITCH: usize = 1;
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+const GLYPH_SUN: u16 = 0xE706;
+const GLYPH_MOON: u16 = 0xE708;
+
+#[derive(Clone, Copy)]
+pub enum Notice {
+    Theme,
+    Wallpaper,
+    Settings,
+}
+
+/// Which notices were already shown this session.
+#[derive(Default)]
+pub struct Notices(u8);
+
+impl Notices {
+    /// True the first time a kind is asked for.
+    pub fn once(&mut self, kind: Notice) -> bool {
+        let bit = 1 << kind as u8;
+        let first = self.0 & bit == 0;
+        self.0 |= bit;
+        first
+    }
+}
+
+pub struct State {
+    pub settings: Settings,
+    /// Manual override: theme held until the instant.
+    pub override_: Option<(Theme, DateTime<Local>)>,
+    /// (apps, system) as last read or written by us.
+    pub last_theme: (Theme, Theme),
+    pub next: Option<DateTime<Local>>,
+    pub hotkey_failed: bool,
+    pub last_wallpaper: Option<PathBuf>,
+    notices: Notices,
+    /// The file exists but couldn't be read: never save defaults over it.
+    save_blocked: bool,
+    icon: HICON,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the state. `None` if the state is already borrowed: a re-entrant message
+/// (e.g. the WM_SETTINGCHANGE our own broadcast delivers to us), which is safe to drop.
+/// The state is borrowed further up this thread's stack (a sent message arrived mid-work).
+fn busy() -> bool {
+    STATE.with(|s| s.try_borrow().is_err())
+}
+
+/// What to post back to ourselves when `msg` arrives while busy, so it isn't lost.
+fn requeue(msg: u32) -> Option<u32> {
+    match msg {
+        WM_APP_RELOAD => Some(WM_APP_RELOAD),
+        WM_APP_TOGGLE | WM_HOTKEY | WM_APP_TRAY => Some(WM_APP_TOGGLE),
+        WM_POWERBROADCAST | WM_TIMER | WM_TIMECHANGE | WM_APP_RECONCILE => Some(WM_APP_RECONCILE),
+        _ => None,
+    }
+}
+
+/// Runs `f` on the state, or posts the work back to ourselves if the state is busy.
+fn run_or_requeue(hwnd: HWND, msg: u32, f: impl FnOnce(&mut State)) {
+    if with_state(f).is_none() && busy() {
+        if let Some(m) = requeue(msg) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), m, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Last packed state for WM_APP_GET_STATE, readable while the state is busy.
+    static PACKED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// The shell's "TaskbarCreated" message id, kept outside the state so it's never missed.
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+pub fn run() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _mutex = CreateMutexW(None, false, w!("Local\\DuskShift.Tray"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                let _ = PostMessageW(Some(h), WM_APP_SHOW_MENU, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: CLASS, ..Default::default() };
+        RegisterClassW(&wc);
+        // Hidden top-level window (not HWND_MESSAGE): it must receive broadcasts.
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW, CLASS, w!("DuskShift"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), None,
+        ) else {
+            return;
+        };
+        let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+        TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let (settings, note) = settings::load(&settings::default_path());
+        let st = State {
+            settings,
+            override_: None,
+            last_theme: switch::read_theme(),
+            next: None,
+            hotkey_failed: false,
+            last_wallpaper: switch::current_wallpaper(),
+            notices: Notices::default(),
+            save_blocked: note == settings::LoadNote::Unreadable,
+            icon: HICON::default(),
+        };
+        STATE.with(|s| *s.borrow_mut() = Some(st));
+        with_state(|st| {
+            add_icon(st, hwnd);
+            settings_note(st, hwnd, note);
+            register_hotkey(st, hwnd);
+            reconcile(st, hwnd);
+            if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
+                open_settings(hwnd); // Sun mode can't run without a location: ask once at startup
+            }
+        });
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_TRAY => match (lp.0 & 0xFFFF) as u32 {
+            NIN_SELECT | NIN_KEYSELECT => run_or_requeue(hwnd, msg, |st| manual_toggle(st, hwnd)),
+            WM_CONTEXTMENU => show_menu(hwnd),
+            _ => {}
+        },
+        WM_APP_SHOW_MENU => show_menu(hwnd),
+        WM_MEASUREITEM => {
+            menu::measure(unsafe { &mut *(lp.0 as *mut MEASUREITEMSTRUCT) });
+            return LRESULT(1);
+        }
+        WM_DRAWITEM => {
+            menu::draw(unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) });
+            return LRESULT(1);
+        }
+        // Menu windows: ask DWM for Win11 rounded corners (owner-drawn menus can lose them).
+        WM_ENTERIDLE if wp.0 as u32 == MSGF_MENU => {
+            let pref = DWMWCP_ROUND;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    HWND(lp.0 as _), DWMWA_WINDOW_CORNER_PREFERENCE, (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                    size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
+            }
+        }
+        WM_HOTKEY | WM_APP_TOGGLE => run_or_requeue(hwnd, msg, |st| manual_toggle(st, hwnd)),
+        WM_APP_RELOAD => run_or_requeue(hwnd, msg, |st| reload(st, hwnd)),
+        WM_APP_GET_STATE => return LRESULT(PACKED.get()),
+        WM_TIMER if wp.0 == TIMER_SWITCH => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
+        WM_TIMECHANGE | WM_APP_RECONCILE => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
+        WM_POWERBROADCAST => {
+            let resumed = match wp.0 as u32 {
+                PBT_APMRESUMEAUTOMATIC => true,
+                PBT_POWERSETTINGCHANGE => unsafe {
+                    let pbs = &*(lp.0 as *const POWERBROADCAST_SETTING);
+                    pbs.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && pbs.Data[0] != 0
+                },
+                _ => false,
+            };
+            if resumed {
+                run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd));
+            }
+            return LRESULT(1);
+        }
+        WM_SETTINGCHANGE if lp.0 != 0 => {
+            if unsafe { PCWSTR(lp.0 as _).to_string() }.is_ok_and(|s| s == "ImmersiveColorSet") {
+                with_state(|st| external_change(st, hwnd));
+            }
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => {
+            if msg != 0 && msg == TASKBAR_CREATED.get() {
+                if with_state(|st| add_icon(st, hwnd)).is_none() && busy() {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+                    }
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+    }
+    LRESULT(0)
+}
+
+/// Re-evaluates the schedule, applies the theme, and arms the timer for the next switch.
+pub fn reconcile(st: &mut State, hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_SWITCH);
+    }
+    st.next = None;
+    if let Some(rules) = st.settings.rules() {
+        let now = Local::now();
+        if st.override_.is_some_and(|(_, until)| now >= until) {
+            st.override_ = None;
+        }
+        let desired = st.override_.map(|o| o.0).unwrap_or_else(|| schedule::desired_theme(&rules, &now));
+        let next = schedule::next_switch(&rules, &now);
+        apply(st, hwnd, desired);
+        // +500 ms so a timer that fires a little early still lands after the switch instant.
+        let ms = ((next - now).num_milliseconds() + 500).clamp(1000, 24 * 3600 * 1000);
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_SWITCH, ms as u32, None);
+        }
+        st.next = Some(next);
+    } else {
+        sync_wallpaper(st, hwnd);
+    }
+    update_icon(st, hwnd);
+}
+
+pub fn manual_toggle(st: &mut State, hwnd: HWND) {
+    let target = switch::read_theme().0.flip();
+    apply(st, hwnd, target);
+    if let Some(rules) = st.settings.rules() {
+        st.override_ = Some((target, schedule::next_switch(&rules, &Local::now())));
+    }
+    update_icon(st, hwnd);
+}
+
+fn reload(st: &mut State, hwnd: HWND) {
+    let (settings, note) = settings::load(&settings::default_path());
+    if note == settings::LoadNote::Unreadable {
+        return; // locked for a moment: keep what we have
+    }
+    st.settings = settings;
+    st.save_blocked = false;
+    settings_note(st, hwnd, note);
+    let _ = settings::set_autostart(st.settings.start_with_windows);
+    register_hotkey(st, hwnd);
+    reconcile(st, hwnd);
+}
+
+/// The light/dark values changed outside DuskShift: hold them as a manual override, write nothing.
+fn external_change(st: &mut State, hwnd: HWND) {
+    let now_theme = switch::read_theme();
+    if now_theme == st.last_theme {
+        return; // accent/transparency change, or our own
+    }
+    st.last_theme = now_theme;
+    if let Some(rules) = st.settings.rules() {
+        st.override_ = Some((now_theme.0, schedule::next_switch(&rules, &Local::now())));
+    }
+    update_icon(st, hwnd);
+}
+
+fn apply(st: &mut State, hwnd: HWND, theme: Theme) {
+    match switch::apply_theme(theme) {
+        Ok(true) => switch_rainmeter(st, theme),
+        Ok(false) => {}
+        Err(_) if st.notices.once(Notice::Theme) => balloon(hwnd, "Couldn't change the theme."),
+        Err(_) => {}
+    }
+    st.last_theme = switch::read_theme();
+    sync_wallpaper(st, hwnd);
+    switch::trim_working_set();
+}
+
+/// Loads the theme's Rainmeter layout. Only called when the theme really changed.
+fn switch_rainmeter(st: &State, theme: Theme) {
+    let rm = &st.settings.rainmeter;
+    if !rm.enabled {
+        return;
+    }
+    if let Some(exe) = switch::rainmeter_exe() {
+        let _ = switch::load_layout(&exe, if theme == Theme::Light { &rm.light_layout } else { &rm.dark_layout });
+    }
+}
+
+/// Sets the wallpaper for the current theme if enabled and not already the one we set.
+fn sync_wallpaper(st: &mut State, hwnd: HWND) {
+    let wp = &st.settings.wallpaper;
+    if !wp.enabled {
+        st.last_wallpaper = None; // turning it back on re-applies, even with the same file
+        return;
+    }
+    let Some(path) = (if st.last_theme.0 == Theme::Light { &wp.light } else { &wp.dark }).clone() else { return };
+    if st.last_wallpaper.as_ref() == Some(&path) {
+        return;
+    }
+    match switch::apply_wallpaper(&path) {
+        Ok(()) => st.last_wallpaper = Some(path),
+        Err(switch::WallpaperError::Missing) if st.notices.once(Notice::Wallpaper) => {
+            balloon(hwnd, "Wallpaper file not found, so only the theme changed. Pick a new image in Settings.");
+        }
+        Err(_) => {}
+    }
+}
+
+fn show_menu(hwnd: HWND) {
+    // The menu loop runs with the state *not* borrowed, so timers and broadcasts still get through.
+    let Some(model) = with_state(|st| menu_model(st)) else { return };
+    match menu::show(&model, hwnd) {
+        Some(Cmd::Exit) => exit(hwnd),
+        Some(cmd) => {
+            with_state(|st| handle(st, hwnd, cmd));
+        }
+        None => {}
+    }
+    switch::trim_working_set();
+}
+
+fn menu_model(st: &State) -> menu::Model {
+    let s = &st.settings;
+    let sun = match st.settings.rules() {
+        Some(Rules::Sun { lat, lon, sunrise_offset_min, sunset_offset_min }) => {
+            Some(match schedule::sun_day(lat, lon, Local::now().date_naive(), &Local) {
+                SunDay::Normal { rise, set } => SunInfo::Times(
+                    (rise + Duration::minutes(sunrise_offset_min as i64)).time(),
+                    (set + Duration::minutes(sunset_offset_min as i64)).time(),
+                ),
+                SunDay::PolarDay => SunInfo::AllDay(Theme::Light),
+                SunDay::PolarNight => SunInfo::AllDay(Theme::Dark),
+            })
+        }
+        _ => None,
+    };
+    menu::Model {
+        theme: st.last_theme.0,
+        mode: s.mode,
+        light_at: s.light_at,
+        dark_at: s.dark_at,
+        sun,
+        sun_needs_location: s.mode == Mode::Sun && s.rules().is_none(),
+        wallpaper: s.wallpaper.enabled,
+        rainmeter: switch::rainmeter_exe().map(|_| s.rainmeter.enabled),
+        hotkey_hint: s.hotkey.enabled.then(|| s.hotkey.combo.clone()),
+    }
+}
+
+fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
+    let set_mode = |st: &mut State, mode: Mode| {
+        st.settings.mode = mode;
+        st.override_ = None; // picking a mode means "follow it now"
+    };
+    match cmd {
+        Cmd::Toggle => return manual_toggle(st, hwnd),
+        Cmd::Settings => return open_settings(hwnd),
+        Cmd::Exit => return,
+        Cmd::ModeSun => set_mode(st, Mode::Sun),
+        Cmd::ModeSchedule => set_mode(st, Mode::Schedule),
+        Cmd::ModeManual => set_mode(st, Mode::Manual),
+        Cmd::LightAt(i) => st.settings.light_at = menu::light_steps()[i],
+        Cmd::DarkAt(i) => st.settings.dark_at = menu::dark_steps()[i],
+        Cmd::Wallpaper => st.settings.wallpaper.enabled = !st.settings.wallpaper.enabled,
+        Cmd::Rainmeter => st.settings.rainmeter.enabled = !st.settings.rainmeter.enabled,
+    }
+    if !st.save_blocked {
+        let _ = settings::save(&settings::default_path(), &st.settings);
+    }
+    reconcile(st, hwnd);
+    if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
+        open_settings(hwnd); // Sun mode needs a location first
+    }
+}
+
+/// Spawns `duskshift.exe --settings` and lets it take the foreground.
+fn open_settings(hwnd: HWND) {
+    let Ok(exe) = std::env::current_exe() else { return balloon(hwnd, "Couldn't open settings.") };
+    match std::process::Command::new(exe).arg("--settings").spawn() {
+        Ok(child) => unsafe {
+            let _ = AllowSetForegroundWindow(child.id());
+        },
+        Err(_) => balloon(hwnd, "Couldn't open settings."),
+    }
+}
+
+fn register_hotkey(st: &mut State, hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), 1);
+    }
+    st.hotkey_failed = false;
+    if !st.settings.hotkey.enabled {
+        return;
+    }
+    st.hotkey_failed = match settings::parse_combo(&st.settings.hotkey.combo) {
+        Some((mods, vk)) => unsafe { RegisterHotKey(Some(hwnd), 1, HOT_KEY_MODIFIERS(mods), vk).is_err() },
+        None => true,
+    };
+}
+
+fn exit(hwnd: HWND) {
+    unsafe {
+        let nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn tooltip(st: &State) -> String {
+    let theme = if st.last_theme.0 == Theme::Dark { "Dark" } else { "Light" };
+    match st.next {
+        Some(n) => format!("DuskShift \u{2014} {theme} until {}", n.format("%H:%M")),
+        None => format!("DuskShift \u{2014} {theme} (manual)"),
+    }
+}
+
+fn settings_note(st: &mut State, hwnd: HWND, note: settings::LoadNote) {
+    if note == settings::LoadNote::BackedUp && st.notices.once(Notice::Settings) {
+        balloon(hwnd, "Settings file couldn't be read, so defaults are in use. The old file is saved as settings.toml.bak.");
+    }
+}
+
+/// Windows notification from the tray icon. Respects Focus/quiet time.
+pub fn balloon(hwnd: HWND, text: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    for (dst, src) in nid.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
+        *dst = src;
+    }
+    for (dst, src) in nid.szInfoTitle.iter_mut().zip("DuskShift".encode_utf16()) {
+        *dst = src;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn icon_data(st: &State, hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: st.icon,
+        ..Default::default()
+    };
+    for (dst, src) in nid.szTip.iter_mut().zip(tooltip(st).encode_utf16().take(127)) {
+        *dst = src;
+    }
+    nid
+}
+
+fn refresh_icon_handle(st: &mut State) {
+    let (apps, system) = st.last_theme;
+    let glyph = if apps == Theme::Light { GLYPH_SUN } else { GLYPH_MOON };
+    let new = unsafe { glyph_icon(glyph, system == Theme::Dark) };
+    if !st.icon.is_invalid() {
+        unsafe {
+            let _ = DestroyIcon(st.icon);
+        }
+    }
+    st.icon = new;
+}
+
+fn add_icon(st: &mut State, hwnd: HWND) {
+    refresh_icon_handle(st);
+    let mut nid = icon_data(st, hwnd);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
+}
+
+fn update_icon(st: &mut State, hwnd: HWND) {
+    let next = st.next.map(|n| (n.hour() * 60 + n.minute()) as u16);
+    PACKED.set(pack_state(st.last_theme.0 == Theme::Dark, st.override_.is_some(), st.hotkey_failed, next));
+    refresh_icon_handle(st);
+    let nid = icon_data(st, hwnd);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+/// Renders one Segoe Fluent Icons glyph into a small-icon-sized HICON, white or black.
+unsafe fn glyph_icon(ch: u16, white: bool) -> HICON {
+    unsafe {
+        let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        let dc = CreateCompatibleDC(None);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: px,
+                biHeight: -px,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return HICON::default();
+        };
+        let old_bmp = SelectObject(dc, color.into());
+        // ponytail: Win11 font; Win10 would need "Segoe MDL2 Assets" (unsupported per PRD).
+        let font = CreateFontW(
+            -px, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, 0, w!("Segoe Fluent Icons"),
+        );
+        let old_font = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00FF_FFFF));
+        let mut rc = RECT { left: 0, top: 0, right: px, bottom: px };
+        let mut text = [ch];
+        DrawTextW(dc, &mut text, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+        let _ = GdiFlush();
+        // White-on-black coverage becomes alpha; colour is premultiplied white or black.
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (px * px) as usize);
+        for p in pixels {
+            let a = *p & 0xFF;
+            *p = if white { a << 24 | a << 16 | a << 8 | a } else { a << 24 };
+        }
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bmp);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        let mask_bits = vec![0u8; (((px + 15) / 16) * 2 * px) as usize];
+        let mask = CreateBitmap(px, px, 1, 1, Some(mask_bits.as_ptr().cast()));
+        let info = ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteObject(color.into());
+        icon
+    }
+}
+
+/// Packs tray state into an LRESULT for the panel: bit0 dark, bit1 override, bit2 hotkey failed,
+/// bits 8-23 next switch in minutes since local midnight (0xFFFF = none).
+pub fn pack_state(dark: bool, override_active: bool, hotkey_failed: bool, next_min: Option<u16>) -> isize {
+    dark as isize | (override_active as isize) << 1 | (hotkey_failed as isize) << 2 | (next_min.unwrap_or(0xFFFF) as isize) << 8
+}
+
+pub fn unpack_state(v: isize) -> (bool, bool, bool, Option<u16>) {
+    let next = ((v >> 8) & 0xFFFF) as u16;
+    (v & 1 != 0, v & 2 != 0, v & 4 != 0, (next != 0xFFFF).then_some(next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_messages_are_requeued() {
+        assert_eq!(requeue(WM_APP_RELOAD), Some(WM_APP_RELOAD));
+        assert_eq!(requeue(WM_APP_TOGGLE), Some(WM_APP_TOGGLE));
+        assert_eq!(requeue(WM_HOTKEY), Some(WM_APP_TOGGLE));
+        assert_eq!(requeue(WM_APP_TRAY), Some(WM_APP_TOGGLE));
+        // Power, timer and clock changes carry nothing we need later: reconcile instead.
+        assert_eq!(requeue(WM_POWERBROADCAST), Some(WM_APP_RECONCILE));
+        assert_eq!(requeue(WM_TIMER), Some(WM_APP_RECONCILE));
+        assert_eq!(requeue(WM_TIMECHANGE), Some(WM_APP_RECONCILE));
+        assert_eq!(requeue(WM_SETTINGCHANGE), None, "usually our own broadcast");
+    }
+
+    #[test]
+    fn busy_only_while_state_is_borrowed() {
+        assert!(!busy());
+        STATE.with(|s| {
+            let _g = s.borrow_mut();
+            assert!(busy());
+        });
+        assert!(!busy());
+    }
+
+    #[test]
+    fn notices_once_per_kind() {
+        let mut n = Notices::default();
+        assert!(n.once(Notice::Theme));
+        assert!(!n.once(Notice::Theme), "second theme failure stays quiet");
+        assert!(n.once(Notice::Wallpaper), "kinds are independent");
+        assert!(!n.once(Notice::Wallpaper));
+        assert!(n.once(Notice::Settings));
+    }
+
+    #[test]
+    fn pack_unpack_roundtrip() {
+        for case in [(true, false, true, Some(1140)), (false, true, false, None), (true, true, true, Some(0))] {
+            assert_eq!(unpack_state(pack_state(case.0, case.1, case.2, case.3)), case);
+        }
+        assert_eq!((pack_state(false, false, false, None) >> 8) & 0xFFFF, 0xFFFF);
+        assert_eq!(pack_state(true, false, false, Some(1)), 1 | (1 << 8));
+    }
+}
