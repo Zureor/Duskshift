@@ -15,6 +15,8 @@ It idles at under 1 MB of RAM.
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 ![License](https://img.shields.io/github/license/Zureor/Duskshift?style=for-the-badge)
 
+<img src="docs/images/demo.webp" width="820" alt="One click: the theme flips, the wallpaper cross-fades and a Rainmeter clock slides across">
+
 <img src="docs/images/menu-light.png" width="300" alt="Tray menu, light"> <img src="docs/images/menu-dark.png" width="300" alt="Tray menu, dark">
 
 </div>
@@ -42,7 +44,7 @@ DuskShift combines all three, and it is built for laptops that already run heavy
   - **Schedule:** switch at the times you pick.
   - **Manual:** switch only when you ask.
 - **Flips both themes:** the app theme (apps, including File Explorer) and the system theme (taskbar, Start).
-- **Wallpaper per theme:** pick one image for light and one for dark.
+- **Wallpaper per theme:** pick one image for light and one for dark. Changes cross-fade (with Windows animation effects on).
 - **Rainmeter layouts:** loads your `DuskLight` / `DuskDark` layouts, or any layouts you choose.
 - **Instant toggle:** left-click the tray icon, or press a global hotkey (default `Win+Shift+D`).
 - **Native Windows 11 look:** a Fluent tray menu and a Windows 11 style settings panel. Both follow the current theme.
@@ -84,6 +86,48 @@ A manual toggle lasts until the next scheduled switch. After that, the schedule 
 1. In Rainmeter, arrange your skins for light mode and save the layout as **DuskLight**.
 2. Arrange them for dark mode and save that layout as **DuskDark**.
 3. In DuskShift, open Settings and turn on **Switch Rainmeter**. You can pick different layouts there.
+
+### Tip: slide and recolour a Rainmeter skin with the theme
+
+Loading a layout reloads every skin, so skins jump into place.
+For a smooth effect like the clock in the demo above, let the skin follow the Windows theme itself.
+DuskShift doesn't need to be involved, and this works whether the theme changes through DuskShift or through Windows Settings.
+
+Add this to the skin's `.ini`. Then change your text meters to `FontColor=#C#,#C#,#C#` and add `DynamicVariables=1` to each of them.
+
+```ini
+[Variables]
+; Dark-mode X position. The light-mode position mirrors it on the right edge of the screen.
+LeftX=65
+; Slide progress from 0 (dark) to 1 (light). The skin saves it so a refresh doesn't jump.
+T=0
+Dir=1
+; Text colour (grey level), changed with the theme
+C=227
+
+[MeasureLightMode]
+Measure=Registry
+RegHKey=HKEY_CURRENT_USER
+RegKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
+RegValue=AppsUseLightTheme
+IfCondition=MeasureLightMode = 1
+IfTrueAction=[!SetVariable Dir 1][!SetVariable C 0][!UpdateMeter *][!Redraw][!WriteKeyValue Variables T 1][!CommandMeasure MeasureShift "Stop 1"][!CommandMeasure MeasureShift "Execute 1"]
+IfFalseAction=[!SetVariable Dir -1][!SetVariable C 227][!UpdateMeter *][!Redraw][!WriteKeyValue Variables T 0][!CommandMeasure MeasureShift "Stop 1"][!CommandMeasure MeasureShift "Execute 1"]
+
+[MeasureShift]
+Measure=Plugin
+Plugin=ActionTimer
+; About 60 frames over roughly 1 s, with an ease-in-out curve
+ActionList1=Repeat Step,10,63
+Step=[!SetVariable T "(Clamp(#T#+#Dir#/60,0,1))"][!Move "(#LeftX#+(2*#SCREENAREAX#+#SCREENAREAWIDTH#-#CURRENTCONFIGWIDTH#-2*#LeftX#)*#T#*#T#*(3-2*#T#))" "#CURRENTCONFIGY#"][!UpdateMeasure MeasureShift]
+DynamicVariables=1
+```
+
+- **Speed:** change both `60`s. A larger number slides more slowly; keep the `Repeat` count about 3 above it.
+- **Frame rate:** Rainmeter can't move a skin more often than about 60 times a second.
+  Each frame moves only a few pixels, so the slide still looks smooth, even on a 120 Hz screen.
+- **Colour:** it switches in one step as the slide starts.
+  Fading it on every frame would mean redrawing the text each time, which makes the slide stutter.
 
 ## License
 
