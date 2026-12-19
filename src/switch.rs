@@ -1,7 +1,6 @@
 //! Applying a theme and a wallpaper to Windows.
 
 use crate::schedule::Theme;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -17,7 +16,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SendMessageTimeoutW,
     SW_SHOWNORMAL, SystemParametersInfoW, WM_SETTINGCHANGE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -70,13 +69,49 @@ pub fn apply_wallpaper(path: &Path) -> Result<(), WallpaperError> {
     if !path.is_file() {
         return Err(WallpaperError::Missing);
     }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Cross-fade trick: 0x52C makes Progman create the slideshow-style wallpaper layer, then
+    // IActiveDesktop with a buffered refresh fades into the new image. SPI_SETDESKWALLPAPER and
+    // IDesktopWallpaper both snap. 0x52C is undocumented: if Windows drops it, this just snaps.
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SMTO_NORMAL};
+    const ACTIVE_DESKTOP: windows::core::GUID = windows::core::GUID::from_u128(0x75048700_ef1f_11d0_9888_006097deacf9);
+    const AD_APPLY_ALL_FORCE_BUFFERED: u32 = 0x7 | 0x8 | 0x10;
     unsafe {
-        SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        )
+        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
+            SendMessageTimeoutW(progman, 0x52C, WPARAM(0), LPARAM(0), SMTO_NORMAL, 500, None);
+        }
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = CoCreateInstance::<_, IActiveDesktop>(&ACTIVE_DESKTOP, None, CLSCTX_INPROC_SERVER).and_then(|ad| {
+            let wide = HSTRING::from(path.as_os_str());
+            ad.SetWallpaper(PCWSTR(wide.as_ptr()), 0).ok()?;
+            let _ = ad.ApplyChanges(AD_APPLY_ALL_FORCE_BUFFERED); // E_FAIL on Win11 (no HTML desktop), but it applies
+            Ok(())
+        });
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        r.map_err(WallpaperError::Api)
     }
-    .map_err(WallpaperError::Api)
+}
+
+use active_desktop::IActiveDesktop;
+
+/// Shell's legacy IActiveDesktop; not in the windows crate's metadata. Only the first three methods are used.
+#[allow(non_snake_case)]
+mod active_desktop {
+    use windows::core::{HRESULT, IUnknown, PCWSTR, PWSTR};
+    #[windows::core::interface("F490EB00-1240-11D1-9888-006097DEACF9")]
+    pub unsafe trait IActiveDesktop: IUnknown {
+        pub fn ApplyChanges(&self, flags: u32) -> HRESULT;
+        pub fn GetWallpaper(&self, buf: PWSTR, cch: u32, flags: u32) -> HRESULT;
+        pub fn SetWallpaper(&self, path: PCWSTR, reserved: u32) -> HRESULT;
+    }
+}
+
+#[test]
+#[ignore] // manual: DUSKSHIFT_WP=<image> cargo test fade_demo -- --ignored
+fn fade_demo() {
+    apply_wallpaper(Path::new(&std::env::var("DUSKSHIFT_WP").unwrap())).unwrap();
 }
 
 /// The wallpaper path Windows currently reports, if any.
