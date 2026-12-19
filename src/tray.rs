@@ -32,6 +32,27 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const GLYPH_SUN: u16 = 0xE706;
 const GLYPH_MOON: u16 = 0xE708;
 
+#[derive(Clone, Copy)]
+pub enum Notice {
+    Theme,
+    Wallpaper,
+    Settings,
+}
+
+/// Which notices were already shown this session.
+#[derive(Default)]
+pub struct Notices(u8);
+
+impl Notices {
+    /// True the first time a kind is asked for.
+    pub fn once(&mut self, kind: Notice) -> bool {
+        let bit = 1 << kind as u8;
+        let first = self.0 & bit == 0;
+        self.0 |= bit;
+        first
+    }
+}
+
 pub struct State {
     pub settings: Settings,
     /// Manual override: theme held until the instant.
@@ -41,6 +62,7 @@ pub struct State {
     pub next: Option<DateTime<Local>>,
     pub hotkey_failed: bool,
     pub last_wallpaper: Option<PathBuf>,
+    notices: Notices,
     taskbar_created: u32,
     icon: HICON,
 }
@@ -76,7 +98,7 @@ pub fn run() {
         };
         let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
 
-        let (settings, _note) = settings::load(&settings::default_path());
+        let (settings, note) = settings::load(&settings::default_path());
         let st = State {
             settings,
             override_: None,
@@ -84,12 +106,14 @@ pub fn run() {
             next: None,
             hotkey_failed: false,
             last_wallpaper: switch::current_wallpaper(),
+            notices: Notices::default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             icon: HICON::default(),
         };
         STATE.with(|s| *s.borrow_mut() = Some(st));
         with_state(|st| {
             add_icon(st, hwnd);
+            settings_note(st, hwnd, note);
             register_hotkey(st, hwnd);
             reconcile(st, hwnd);
         });
@@ -195,7 +219,7 @@ pub fn reconcile(st: &mut State, hwnd: HWND) {
         }
         let desired = st.override_.map(|o| o.0).unwrap_or_else(|| schedule::desired_theme(&rules, &now));
         let next = schedule::next_switch(&rules, &now);
-        apply(st, desired);
+        apply(st, hwnd, desired);
         // +500 ms so a timer that fires a little early still lands after the switch instant.
         let ms = ((next - now).num_milliseconds() + 500).clamp(1000, 24 * 3600 * 1000);
         unsafe {
@@ -203,14 +227,14 @@ pub fn reconcile(st: &mut State, hwnd: HWND) {
         }
         st.next = Some(next);
     } else {
-        sync_wallpaper(st);
+        sync_wallpaper(st, hwnd);
     }
     update_icon(st, hwnd);
 }
 
 pub fn manual_toggle(st: &mut State, hwnd: HWND) {
     let target = switch::read_theme().0.flip();
-    apply(st, target);
+    apply(st, hwnd, target);
     if let Some(rules) = st.settings.rules() {
         st.override_ = Some((target, schedule::next_switch(&rules, &Local::now())));
     }
@@ -218,7 +242,9 @@ pub fn manual_toggle(st: &mut State, hwnd: HWND) {
 }
 
 fn reload(st: &mut State, hwnd: HWND) {
-    st.settings = settings::load(&settings::default_path()).0;
+    let (settings, note) = settings::load(&settings::default_path());
+    st.settings = settings;
+    settings_note(st, hwnd, note);
     let _ = settings::set_autostart(st.settings.start_with_windows);
     register_hotkey(st, hwnd);
     reconcile(st, hwnd);
@@ -237,15 +263,17 @@ fn external_change(st: &mut State, hwnd: HWND) {
     update_icon(st, hwnd);
 }
 
-fn apply(st: &mut State, theme: Theme) {
-    let _ = switch::apply_theme(theme); // ponytail: error balloon comes in the error-handling task
+fn apply(st: &mut State, hwnd: HWND, theme: Theme) {
+    if switch::apply_theme(theme).is_err() && st.notices.once(Notice::Theme) {
+        balloon(hwnd, "Couldn't change the theme.");
+    }
     st.last_theme = switch::read_theme();
-    sync_wallpaper(st);
+    sync_wallpaper(st, hwnd);
     switch::trim_working_set();
 }
 
 /// Sets the wallpaper for the current theme if enabled and not already the one we set.
-fn sync_wallpaper(st: &mut State) {
+fn sync_wallpaper(st: &mut State, hwnd: HWND) {
     let wp = &st.settings.wallpaper;
     if !wp.enabled {
         st.last_wallpaper = None; // turning it back on re-applies, even with the same file
@@ -255,8 +283,12 @@ fn sync_wallpaper(st: &mut State) {
     if st.last_wallpaper.as_ref() == Some(&path) {
         return;
     }
-    if switch::apply_wallpaper(&path).is_ok() {
-        st.last_wallpaper = Some(path);
+    match switch::apply_wallpaper(&path) {
+        Ok(()) => st.last_wallpaper = Some(path),
+        Err(switch::WallpaperError::Missing) if st.notices.once(Notice::Wallpaper) => {
+            balloon(hwnd, "Wallpaper file not found, so only the theme changed. Pick a new image in Settings.");
+        }
+        Err(_) => {}
     }
 }
 
@@ -326,12 +358,13 @@ fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
 }
 
 /// Spawns `duskshift.exe --settings` and lets it take the foreground.
-fn open_settings(_hwnd: HWND) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    if let Ok(child) = std::process::Command::new(exe).arg("--settings").spawn() {
-        unsafe {
+fn open_settings(hwnd: HWND) {
+    let Ok(exe) = std::env::current_exe() else { return balloon(hwnd, "Couldn't open settings.") };
+    match std::process::Command::new(exe).arg("--settings").spawn() {
+        Ok(child) => unsafe {
             let _ = AllowSetForegroundWindow(child.id());
-        }
+        },
+        Err(_) => balloon(hwnd, "Couldn't open settings."),
     }
 }
 
@@ -362,6 +395,33 @@ fn tooltip(st: &State) -> String {
     match st.next {
         Some(n) => format!("DuskShift \u{2014} {theme} until {}", n.format("%H:%M")),
         None => format!("DuskShift \u{2014} {theme} (manual)"),
+    }
+}
+
+fn settings_note(st: &mut State, hwnd: HWND, note: settings::LoadNote) {
+    if note == settings::LoadNote::BackedUp && st.notices.once(Notice::Settings) {
+        balloon(hwnd, "Settings file couldn't be read, so defaults are in use. The old file is saved as settings.toml.bak.");
+    }
+}
+
+/// Windows notification from the tray icon. Respects Focus/quiet time.
+pub fn balloon(hwnd: HWND, text: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    for (dst, src) in nid.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
+        *dst = src;
+    }
+    for (dst, src) in nid.szInfoTitle.iter_mut().zip("DuskShift".encode_utf16()) {
+        *dst = src;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -480,6 +540,16 @@ pub fn unpack_state(v: isize) -> (bool, bool, bool, Option<u16>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_once_per_kind() {
+        let mut n = Notices::default();
+        assert!(n.once(Notice::Theme));
+        assert!(!n.once(Notice::Theme), "second theme failure stays quiet");
+        assert!(n.once(Notice::Wallpaper), "kinds are independent");
+        assert!(!n.once(Notice::Wallpaper));
+        assert!(n.once(Notice::Settings));
+    }
 
     #[test]
     fn pack_unpack_roundtrip() {
