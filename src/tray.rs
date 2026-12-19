@@ -264,12 +264,26 @@ fn external_change(st: &mut State, hwnd: HWND) {
 }
 
 fn apply(st: &mut State, hwnd: HWND, theme: Theme) {
-    if switch::apply_theme(theme).is_err() && st.notices.once(Notice::Theme) {
-        balloon(hwnd, "Couldn't change the theme.");
+    match switch::apply_theme(theme) {
+        Ok(true) => switch_rainmeter(st, theme),
+        Ok(false) => {}
+        Err(_) if st.notices.once(Notice::Theme) => balloon(hwnd, "Couldn't change the theme."),
+        Err(_) => {}
     }
     st.last_theme = switch::read_theme();
     sync_wallpaper(st, hwnd);
     switch::trim_working_set();
+}
+
+/// Loads the theme's Rainmeter layout. Only called when the theme really changed.
+fn switch_rainmeter(st: &State, theme: Theme) {
+    let rm = &st.settings.rainmeter;
+    if !rm.enabled {
+        return;
+    }
+    if let Some(exe) = switch::rainmeter_exe() {
+        let _ = switch::load_layout(&exe, if theme == Theme::Light { &rm.light_layout } else { &rm.dark_layout });
+    }
 }
 
 /// Sets the wallpaper for the current theme if enabled and not already the one we set.
@@ -328,7 +342,7 @@ fn menu_model(st: &State) -> menu::Model {
         sun,
         sun_needs_location: s.mode == Mode::Sun && s.rules().is_none(),
         wallpaper: s.wallpaper.enabled,
-        rainmeter: None,
+        rainmeter: switch::rainmeter_exe().map(|_| s.rainmeter.enabled),
         hotkey_hint: s.hotkey.enabled.then(|| s.hotkey.combo.clone()),
     }
 }

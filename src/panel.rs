@@ -2,6 +2,7 @@
 
 use crate::schedule::{self, SunDay};
 use crate::settings::{self, Mode, Settings};
+use crate::switch;
 use crate::tray::{CLASS, WM_APP_GET_STATE, WM_APP_RELOAD, WM_APP_TOGGLE, unpack_state};
 use chrono::{Local, NaiveTime};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -34,6 +35,9 @@ pub struct Form {
     pub wallpaper_on: bool,
     pub hotkey_on: bool,
     pub autostart: bool,
+    pub rainmeter_on: bool,
+    pub light_layout: String,
+    pub dark_layout: String,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -75,6 +79,9 @@ pub fn apply_form(form: &Form, base: &Settings) -> Result<Settings, FormErrors> 
     s.wallpaper.enabled = form.wallpaper_on;
     s.hotkey.enabled = form.hotkey_on;
     s.start_with_windows = form.autostart;
+    s.rainmeter.enabled = form.rainmeter_on;
+    s.rainmeter.light_layout = form.light_layout.clone();
+    s.rainmeter.dark_layout = form.dark_layout.clone();
     if e == FormErrors::default() { Ok(s) } else { Err(e) }
 }
 
@@ -320,6 +327,13 @@ fn fill(ui: &Panel, s: &Settings) {
     ui.set_hotkey(s.hotkey.combo.as_str().into());
     ui.set_autostart(s.start_with_windows);
     ui.set_version(VERSION.into());
+    ui.set_rainmeter_found(switch::rainmeter_exe().is_some());
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    let layouts: Vec<slint::SharedString> = switch::rainmeter_layouts(&appdata).into_iter().map(Into::into).collect();
+    ui.set_layouts(Rc::new(slint::VecModel::from(layouts)).into());
+    ui.set_rainmeter_on(s.rainmeter.enabled);
+    ui.set_light_layout(s.rainmeter.light_layout.as_str().into());
+    ui.set_dark_layout(s.rainmeter.dark_layout.as_str().into());
     fill_thumbs(ui, s);
 }
 
@@ -346,6 +360,9 @@ fn form(ui: &Panel) -> Form {
         wallpaper_on: ui.get_wallpaper_on(),
         hotkey_on: ui.get_hotkey_on(),
         autostart: ui.get_autostart(),
+        rainmeter_on: ui.get_rainmeter_on(),
+        light_layout: ui.get_light_layout().into(),
+        dark_layout: ui.get_dark_layout().into(),
     }
 }
 
@@ -504,6 +521,9 @@ mod tests {
             wallpaper_on: true,
             hotkey_on: true,
             autostart: true,
+            rainmeter_on: true,
+            light_layout: "Day".into(),
+            dark_layout: "Night".into(),
         }
     }
 
@@ -519,6 +539,8 @@ mod tests {
         assert!(s.wallpaper.enabled && s.hotkey.enabled && s.start_with_windows);
         assert_eq!(s.wallpaper.light, Some("C:\\day.jpg".into()), "paths are kept");
         assert_eq!((s.sun.lat, s.sun.lon), (None, None), "empty location stays unset");
+        assert!(s.rainmeter.enabled);
+        assert_eq!((s.rainmeter.light_layout.as_str(), s.rainmeter.dark_layout.as_str()), ("Day", "Night"));
     }
 
     #[test]

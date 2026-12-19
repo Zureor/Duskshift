@@ -1,4 +1,4 @@
-import { Button, Switch, LineEdit, SpinBox, Palette, ScrollView } from "std-widgets.slint";
+import { Button, Switch, LineEdit, SpinBox, Palette, ScrollView, ComboBox } from "std-widgets.slint";
 
 global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -124,6 +124,11 @@ export component Panel inherits Window {
     in-out property <bool> capturing;
     in-out property <bool> autostart;
     in property <string> version;
+    in property <bool> rainmeter-found;
+    in property <[string]> layouts;
+    in-out property <bool> rainmeter-on;
+    in-out property <string> light-layout;
+    in-out property <string> dark-layout;
 
     callback changed();
     callback switch-now();
@@ -290,6 +295,26 @@ export component Panel inherits Window {
                             }
                             Button { text: "Browse " + slot.label.to-lowercase() + "\u{2026}"; clicked => { root.browse(slot.dark); } }
                         }
+                    }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E8A9}";
+                        title: "Switch Rainmeter";
+                        subtitle: root.rainmeter-found ? "Load a layout for each theme" : "Rainmeter not found";
+                        Switch {
+                            enabled: root.rainmeter-found;
+                            checked <=> root.rainmeter-on;
+                            toggled => { root.changed(); }
+                        }
+                    }
+                    if root.rainmeter-found && root.rainmeter-on: HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Light"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
+                        ComboBox { model: root.layouts; current-value <=> root.light-layout; selected => { root.changed(); } }
+                        Text { text: "Dark"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
+                        ComboBox { model: root.layouts; current-value <=> root.dark-layout; selected => { root.changed(); } }
                     }
                 }
 
