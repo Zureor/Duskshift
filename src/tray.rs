@@ -377,24 +377,27 @@ fn menu_model(st: &State) -> menu::Model {
 }
 
 fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
-    let set_mode = |st: &mut State, mode: Mode| {
-        st.settings.mode = mode;
-        st.override_ = None; // picking a mode means "follow it now"
-    };
-    match cmd {
+    let change: Box<dyn Fn(&mut Settings)> = match cmd {
         Cmd::Toggle => return manual_toggle(st, hwnd),
         Cmd::Settings => return open_settings(hwnd),
         Cmd::Exit => return,
-        Cmd::ModeSun => set_mode(st, Mode::Sun),
-        Cmd::ModeSchedule => set_mode(st, Mode::Schedule),
-        Cmd::ModeManual => set_mode(st, Mode::Manual),
-        Cmd::LightAt(i) => st.settings.light_at = menu::light_steps()[i],
-        Cmd::DarkAt(i) => st.settings.dark_at = menu::dark_steps()[i],
-        Cmd::Wallpaper => st.settings.wallpaper.enabled = !st.settings.wallpaper.enabled,
-        Cmd::Rainmeter => st.settings.rainmeter.enabled = !st.settings.rainmeter.enabled,
+        Cmd::ModeSun => Box::new(|s| s.mode = Mode::Sun),
+        Cmd::ModeSchedule => Box::new(|s| s.mode = Mode::Schedule),
+        Cmd::ModeManual => Box::new(|s| s.mode = Mode::Manual),
+        Cmd::LightAt(i) => Box::new(move |s| s.light_at = menu::light_steps()[i]),
+        Cmd::DarkAt(i) => Box::new(move |s| s.dark_at = menu::dark_steps()[i]),
+        Cmd::Wallpaper => Box::new(|s| s.wallpaper.enabled = !s.wallpaper.enabled),
+        Cmd::Rainmeter => Box::new(|s| s.rainmeter.enabled = !s.rainmeter.enabled),
+    };
+    if matches!(cmd, Cmd::ModeSun | Cmd::ModeSchedule | Cmd::ModeManual) {
+        st.override_ = None; // picking a mode means "follow it now"
     }
-    if !st.save_blocked {
-        let _ = settings::save(&settings::default_path(), &st.settings);
+    // Apply the one change to the file as it is now: the panel may have saved since our last reload,
+    // and saving our copy whole would undo those edits.
+    let edited = (!st.save_blocked).then(|| settings::edit(&settings::default_path(), &st.settings, &change)).flatten();
+    match edited {
+        Some(s) => st.settings = s,
+        None => change(&mut st.settings), // can't save right now: change only what we hold
     }
     reconcile(st, hwnd);
     if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {

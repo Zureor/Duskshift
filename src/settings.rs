@@ -141,6 +141,20 @@ pub fn save(path: &Path, s: &Settings) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Read-modify-write: applies `f` to the file as it is now (not to a possibly stale copy), saves,
+/// and returns the result. `fallback` stands in for a missing or broken file. `None` (nothing
+/// saved) if the file can't be read, so another process's edits are never overwritten.
+pub fn edit(path: &Path, fallback: &Settings, f: impl FnOnce(&mut Settings)) -> Option<Settings> {
+    let mut s = match load(path) {
+        (_, LoadNote::Unreadable) => return None,
+        (s, LoadNote::Ok) => s,
+        _ => fallback.clone(),
+    };
+    f(&mut s);
+    save(path, &s).ok()?;
+    Some(s)
+}
+
 impl Settings {
     /// `None` for Manual mode, or Sun mode without a valid location.
     pub fn rules(&self) -> Option<Rules> {
@@ -239,6 +253,30 @@ mod tests {
         let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
         assert_eq!(load(&p).1, LoadNote::Unreadable);
         assert!(!p.with_extension("toml.bak").exists(), "a locked file is not touched");
+    }
+
+    #[test]
+    fn edit_keeps_what_another_process_saved() {
+        let p = tmp("edit");
+        let mut on_disk = Settings::default();
+        on_disk.wallpaper.light = Some("C:\\day.jpg".into()); // saved by the panel
+        save(&p, &on_disk).unwrap();
+        let stale = Settings::default(); // tray's copy, missed the reload
+        let s = edit(&p, &stale, |s| s.wallpaper.enabled = true).unwrap();
+        assert!(s.wallpaper.enabled);
+        assert_eq!(s.wallpaper.light, Some("C:\\day.jpg".into()), "panel's edit survives");
+        assert_eq!(load(&p).0, s, "and is what's on disk");
+    }
+
+    #[test]
+    fn edit_never_saves_over_a_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = tmp("edit-locked");
+        std::fs::write(&p, "mode = \"manual\"\n").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(edit(&p, &Settings::default(), |s| s.wallpaper.enabled = true).is_none());
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mode = \"manual\"\n");
     }
 
     fn tmp(name: &str) -> PathBuf {
