@@ -85,28 +85,6 @@ A manual toggle lasts until the next scheduled switch. After that, the schedule 
 2. Arrange them for dark mode and save that layout as **DuskDark**.
 3. In DuskShift, open Settings and turn on **Switch Rainmeter**. You can pick different layouts there.
 
-## Build from source
-
-You need Rust 1.99 or later (edition 2024) and Windows 11.
-
-```powershell
-cargo build --release          # target\release\duskshift.exe
-cargo test
-```
-
-To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then run:
-
-```powershell
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\duskshift.iss   # dist\DuskShift-Setup-<version>.exe
-```
-
-The product, design and architecture notes are in [`docs/`](docs).
-
-## Built with
-
-[Rust](https://www.rust-lang.org/) · [windows-rs](https://github.com/microsoft/windows-rs) (plain Win32 for the tray) ·
-[Slint](https://slint.dev/) (settings panel) · [sunrise](https://crates.io/crates/sunrise) · [Inno Setup](https://jrsoftware.org/isinfo.php)
-
 ## License
 
 [MIT](LICENSE) © 2026 Md. Shoaib Rana
