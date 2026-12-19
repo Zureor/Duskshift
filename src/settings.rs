@@ -91,6 +91,8 @@ pub enum LoadNote {
     Ok,
     Missing,
     BackedUp,
+    /// Exists but couldn't be read (locked): don't save over it.
+    Unreadable,
 }
 
 mod hhmm {
@@ -110,10 +112,16 @@ pub fn default_path() -> PathBuf {
     appdata.join("DuskShift").join("settings.toml")
 }
 
-/// Missing file -> defaults. Unparseable file -> renamed to `settings.toml.bak`, defaults.
+/// Missing file -> defaults. Unparseable or non-UTF-8 file -> renamed to `settings.toml.bak`, defaults.
+/// Any other read error (e.g. locked) -> defaults with `Unreadable`; callers must not save over it.
 pub fn load(path: &Path) -> (Settings, LoadNote) {
-    let Ok(text) = std::fs::read_to_string(path) else { return (Settings::default(), LoadNote::Missing) };
-    match toml::from_str(&text) {
+    let parsed = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|_| ()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), LoadNote::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(()),
+        Err(_) => return (Settings::default(), LoadNote::Unreadable),
+    };
+    match parsed {
         Ok(s) => (s, LoadNote::Ok),
         Err(_) => {
             let _ = std::fs::rename(path, path.with_extension("toml.bak"));
@@ -214,6 +222,24 @@ pub fn set_autostart(on: bool) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_utf8_backs_up() {
+        let p = tmp("utf8");
+        std::fs::write(&p, b"mode = \"sun\"\n# caf\xE9\n").unwrap();
+        assert_eq!(load(&p).1, LoadNote::BackedUp);
+        assert!(p.with_extension("toml.bak").exists());
+    }
+
+    #[test]
+    fn locked_file_is_unreadable_not_missing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = tmp("locked");
+        std::fs::write(&p, "mode = \"manual\"\n").unwrap();
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert_eq!(load(&p).1, LoadNote::Unreadable);
+        assert!(!p.with_extension("toml.bak").exists(), "a locked file is not touched");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("duskshift-test-{name}-{}", std::process::id()));

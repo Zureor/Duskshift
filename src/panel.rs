@@ -50,6 +50,7 @@ pub const TIME_ERROR: &str = "Enter times as HH:MM, for example 07:30.";
 pub const LOCATION_ERROR: &str = "Latitude must be between -90 and 90, longitude between -180 and 180.";
 pub const LOCATE_FAILED: &str =
     "Couldn't get your location. Turn on location in Windows Settings or type coordinates.";
+pub const LOCKED: &str = "Settings file is in use by another app. Close it, then reopen settings.";
 pub const HOTKEY_TAKEN: &str = "That shortcut is taken by another app.";
 pub const HOTKEY_INVALID: &str = "Use Win, Ctrl or Alt with a letter, number or F-key.";
 
@@ -59,9 +60,11 @@ pub fn apply_form(form: &Form, base: &Settings) -> Result<Settings, FormErrors> 
     let mut e = FormErrors::default();
     s.mode = [Mode::Sun, Mode::Schedule, Mode::Manual][form.mode.clamp(0, 2) as usize];
     let time = |t: &str| NaiveTime::parse_from_str(t.trim(), "%H:%M").ok();
+    // Only the shown card's fields can block a save; an invalid hidden field keeps its saved value.
     match (time(&form.light_at), time(&form.dark_at)) {
         (Some(l), Some(d)) => (s.light_at, s.dark_at) = (l, d),
-        _ => e.time = TIME_ERROR.into(),
+        _ if s.mode == Mode::Schedule => e.time = TIME_ERROR.into(),
+        _ => {}
     }
     let coord = |t: &str, max: f64| -> Result<Option<f64>, ()> {
         let t = t.trim();
@@ -72,7 +75,8 @@ pub fn apply_form(form: &Form, base: &Settings) -> Result<Settings, FormErrors> 
     };
     match (coord(&form.lat, 90.0), coord(&form.lon, 180.0)) {
         (Ok(lat), Ok(lon)) => (s.sun.lat, s.sun.lon) = (lat, lon),
-        _ => e.location = LOCATION_ERROR.into(),
+        _ if s.mode == Mode::Sun => e.location = LOCATION_ERROR.into(),
+        _ => {}
     }
     s.sun.sunrise_offset_min = form.sunrise_off.clamp(-120, 120);
     s.sun.sunset_offset_min = form.sunset_off.clamp(-120, 120);
@@ -142,15 +146,24 @@ pub fn run() {
         .select();
     let Ok(ui) = Panel::new() else { return };
     let path = settings::default_path();
-    let st = Rc::new(RefCell::new(settings::load(&path).0));
+    let (loaded, note) = settings::load(&path);
+    let readonly = note == settings::LoadNote::Unreadable;
+    let st = Rc::new(RefCell::new(loaded));
     fill(&ui, &st.borrow());
     refresh_status(&ui);
+    if readonly {
+        ui.set_status(LOCKED.into());
+    }
 
     let commit = {
         let (weak, st, path) = (ui.as_weak(), st.clone(), path.clone());
         Rc::new(move || {
             let Some(ui) = weak.upgrade() else { return };
             let s = st.borrow();
+            if readonly {
+                ui.set_status(LOCKED.into()); // never save defaults over a file we couldn't read
+                return;
+            }
             let _ = settings::save(&path, &s);
             if send(WM_APP_RELOAD).is_none() {
                 let _ = settings::set_autostart(s.start_with_windows); // no tray to do it
@@ -565,6 +578,26 @@ mod tests {
         assert_eq!(apply_form(&f, &Settings::default()).unwrap_err().location, LOCATION_ERROR);
         f.lat = "abc".into();
         assert_eq!(apply_form(&f, &Settings::default()).unwrap_err().location, LOCATION_ERROR);
+    }
+
+    #[test]
+    fn hidden_invalid_field_does_not_block_save() {
+        let mut base = Settings::default();
+        base.sun.lat = Some(10.0);
+        let mut f = form(); // schedule mode
+        f.lat = "200".into(); // hidden in schedule mode
+        f.autostart = true;
+        let s = apply_form(&f, &base).expect("schedule mode ignores the hidden location");
+        assert!(s.start_with_windows);
+        assert_eq!(s.sun.lat, Some(10.0), "invalid hidden value keeps the saved one");
+
+        let mut f = form();
+        f.mode = 0; // sun: times are hidden
+        f.lat = "23.81".into();
+        f.lon = "90.41".into();
+        f.light_at = "99:99".into();
+        let s = apply_form(&f, &base).expect("sun mode ignores the hidden times");
+        assert_eq!((s.mode, s.light_at), (Mode::Sun, base.light_at));
     }
 
     #[test]

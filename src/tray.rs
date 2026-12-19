@@ -26,6 +26,8 @@ pub const WM_APP_RELOAD: u32 = WM_APP + 2;
 pub const WM_APP_GET_STATE: u32 = WM_APP + 3;
 pub const WM_APP_TOGGLE: u32 = WM_APP + 4;
 pub const WM_APP_TRAY: u32 = WM_APP + 5;
+/// Internal: re-run reconcile (queued when a power/timer/clock event arrived while busy).
+pub const WM_APP_RECONCILE: u32 = WM_APP + 6;
 pub const CLASS: PCWSTR = w!("DuskShiftTray");
 const TIMER_SWITCH: usize = 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -63,7 +65,8 @@ pub struct State {
     pub hotkey_failed: bool,
     pub last_wallpaper: Option<PathBuf>,
     notices: Notices,
-    taskbar_created: u32,
+    /// The file exists but couldn't be read: never save defaults over it.
+    save_blocked: bool,
     icon: HICON,
 }
 
@@ -73,6 +76,39 @@ thread_local! {
 
 /// Runs `f` on the state. `None` if the state is already borrowed: a re-entrant message
 /// (e.g. the WM_SETTINGCHANGE our own broadcast delivers to us), which is safe to drop.
+/// The state is borrowed further up this thread's stack (a sent message arrived mid-work).
+fn busy() -> bool {
+    STATE.with(|s| s.try_borrow().is_err())
+}
+
+/// What to post back to ourselves when `msg` arrives while busy, so it isn't lost.
+fn requeue(msg: u32) -> Option<u32> {
+    match msg {
+        WM_APP_RELOAD => Some(WM_APP_RELOAD),
+        WM_APP_TOGGLE | WM_HOTKEY | WM_APP_TRAY => Some(WM_APP_TOGGLE),
+        WM_POWERBROADCAST | WM_TIMER | WM_TIMECHANGE | WM_APP_RECONCILE => Some(WM_APP_RECONCILE),
+        _ => None,
+    }
+}
+
+/// Runs `f` on the state, or posts the work back to ourselves if the state is busy.
+fn run_or_requeue(hwnd: HWND, msg: u32, f: impl FnOnce(&mut State)) {
+    if with_state(f).is_none() && busy() {
+        if let Some(m) = requeue(msg) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), m, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Last packed state for WM_APP_GET_STATE, readable while the state is busy.
+    static PACKED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// The shell's "TaskbarCreated" message id, kept outside the state so it's never missed.
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
@@ -98,6 +134,7 @@ pub fn run() {
         };
         let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
 
+        TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         let (settings, note) = settings::load(&settings::default_path());
         let st = State {
             settings,
@@ -107,7 +144,7 @@ pub fn run() {
             hotkey_failed: false,
             last_wallpaper: switch::current_wallpaper(),
             notices: Notices::default(),
-            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            save_blocked: note == settings::LoadNote::Unreadable,
             icon: HICON::default(),
         };
         STATE.with(|s| *s.borrow_mut() = Some(st));
@@ -116,6 +153,9 @@ pub fn run() {
             settings_note(st, hwnd, note);
             register_hotkey(st, hwnd);
             reconcile(st, hwnd);
+            if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
+                open_settings(hwnd); // Sun mode can't run without a location: ask once at startup
+            }
         });
 
         let mut msg = MSG::default();
@@ -129,9 +169,7 @@ pub fn run() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_TRAY => match (lp.0 & 0xFFFF) as u32 {
-            NIN_SELECT | NIN_KEYSELECT => {
-                with_state(|st| manual_toggle(st, hwnd));
-            }
+            NIN_SELECT | NIN_KEYSELECT => run_or_requeue(hwnd, msg, |st| manual_toggle(st, hwnd)),
             WM_CONTEXTMENU => show_menu(hwnd),
             _ => {}
         },
@@ -154,28 +192,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 );
             }
         }
-        WM_HOTKEY => {
-            with_state(|st| manual_toggle(st, hwnd));
-        }
-        WM_APP_TOGGLE => {
-            with_state(|st| manual_toggle(st, hwnd));
-        }
-        WM_APP_RELOAD => {
-            with_state(|st| reload(st, hwnd));
-        }
-        WM_APP_GET_STATE => {
-            return LRESULT(with_state(|st| {
-                let next = st.next.map(|n| (n.hour() * 60 + n.minute()) as u16);
-                pack_state(st.last_theme.0 == Theme::Dark, st.override_.is_some(), st.hotkey_failed, next)
-            })
-            .unwrap_or(0));
-        }
-        WM_TIMER if wp.0 == TIMER_SWITCH => {
-            with_state(|st| reconcile(st, hwnd));
-        }
-        WM_TIMECHANGE => {
-            with_state(|st| reconcile(st, hwnd));
-        }
+        WM_HOTKEY | WM_APP_TOGGLE => run_or_requeue(hwnd, msg, |st| manual_toggle(st, hwnd)),
+        WM_APP_RELOAD => run_or_requeue(hwnd, msg, |st| reload(st, hwnd)),
+        WM_APP_GET_STATE => return LRESULT(PACKED.get()),
+        WM_TIMER if wp.0 == TIMER_SWITCH => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
+        WM_TIMECHANGE | WM_APP_RECONCILE => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
         WM_POWERBROADCAST => {
             let resumed = match wp.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => true,
@@ -186,7 +207,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ => false,
             };
             if resumed {
-                with_state(|st| reconcile(st, hwnd));
+                run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd));
             }
             return LRESULT(1);
         }
@@ -197,8 +218,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => {
-            if with_state(|st| st.taskbar_created == msg).unwrap_or(false) {
-                with_state(|st| add_icon(st, hwnd));
+            if msg != 0 && msg == TASKBAR_CREATED.get() {
+                if with_state(|st| add_icon(st, hwnd)).is_none() && busy() {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+                    }
+                }
             }
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
         }
@@ -243,7 +268,11 @@ pub fn manual_toggle(st: &mut State, hwnd: HWND) {
 
 fn reload(st: &mut State, hwnd: HWND) {
     let (settings, note) = settings::load(&settings::default_path());
+    if note == settings::LoadNote::Unreadable {
+        return; // locked for a moment: keep what we have
+    }
     st.settings = settings;
+    st.save_blocked = false;
     settings_note(st, hwnd, note);
     let _ = settings::set_autostart(st.settings.start_with_windows);
     register_hotkey(st, hwnd);
@@ -364,7 +393,9 @@ fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
         Cmd::Wallpaper => st.settings.wallpaper.enabled = !st.settings.wallpaper.enabled,
         Cmd::Rainmeter => st.settings.rainmeter.enabled = !st.settings.rainmeter.enabled,
     }
-    let _ = settings::save(&settings::default_path(), &st.settings);
+    if !st.save_blocked {
+        let _ = settings::save(&settings::default_path(), &st.settings);
+    }
     reconcile(st, hwnd);
     if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
         open_settings(hwnd); // Sun mode needs a location first
@@ -478,6 +509,8 @@ fn add_icon(st: &mut State, hwnd: HWND) {
 }
 
 fn update_icon(st: &mut State, hwnd: HWND) {
+    let next = st.next.map(|n| (n.hour() * 60 + n.minute()) as u16);
+    PACKED.set(pack_state(st.last_theme.0 == Theme::Dark, st.override_.is_some(), st.hotkey_failed, next));
     refresh_icon_handle(st);
     let nid = icon_data(st, hwnd);
     unsafe {
@@ -554,6 +587,29 @@ pub fn unpack_state(v: isize) -> (bool, bool, bool, Option<u16>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_messages_are_requeued() {
+        assert_eq!(requeue(WM_APP_RELOAD), Some(WM_APP_RELOAD));
+        assert_eq!(requeue(WM_APP_TOGGLE), Some(WM_APP_TOGGLE));
+        assert_eq!(requeue(WM_HOTKEY), Some(WM_APP_TOGGLE));
+        assert_eq!(requeue(WM_APP_TRAY), Some(WM_APP_TOGGLE));
+        // Power, timer and clock changes carry nothing we need later: reconcile instead.
+        assert_eq!(requeue(WM_POWERBROADCAST), Some(WM_APP_RECONCILE));
+        assert_eq!(requeue(WM_TIMER), Some(WM_APP_RECONCILE));
+        assert_eq!(requeue(WM_TIMECHANGE), Some(WM_APP_RECONCILE));
+        assert_eq!(requeue(WM_SETTINGCHANGE), None, "usually our own broadcast");
+    }
+
+    #[test]
+    fn busy_only_while_state_is_borrowed() {
+        assert!(!busy());
+        STATE.with(|s| {
+            let _g = s.borrow_mut();
+            assert!(busy());
+        });
+        assert!(!busy());
+    }
 
     #[test]
     fn notices_once_per_kind() {
