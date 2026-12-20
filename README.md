@@ -45,6 +45,8 @@ DuskShift combines all three, and it is built for laptops that already run heavy
   - **Manual:** switch only when you ask.
 - **Flips both themes:** the app theme (apps, including File Explorer) and the system theme (taskbar, Start).
 - **Wallpaper per theme:** pick one image for light and one for dark. Changes cross-fade (with Windows animation effects on).
+- **Power rules:** "Light while charging" and "Dark with Energy Saver" override the schedule while they apply.
+- **On the go:** one switch turns on Energy Saver, dark mode and 60 Hz on the laptop screen. Turning it off (or exiting DuskShift) puts Energy Saver and the refresh rate back the way they were.
 - **Rainmeter layouts:** loads your `DuskLight` / `DuskDark` layouts, or any layouts you choose.
 - **Instant toggle:** left-click the tray icon, or press a global hotkey (default `Win+Shift+D`).
 - **Native Windows 11 look:** a Fluent tray menu and a Windows 11 style settings panel. Both follow the current theme.
@@ -79,7 +81,9 @@ Your settings file stays in `%APPDATA%\DuskShift`. Delete that folder if you don
 | `Win+Shift+D` | Toggle from anywhere (enable it and change the keys in Settings) |
 | **Settings** | Panel with every option. It closes when you click away |
 
-A manual toggle lasts until the next scheduled switch. After that, the schedule takes over again.
+A manual toggle lasts until the next scheduled switch, or until you plug in, unplug, or Energy Saver or On the go changes. After that, the rules take over again.
+
+When several rules apply, the first one wins: **charging** (light), then **On the go** (dark), then **Energy Saver** (dark), then the **schedule**.
 
 ### Rainmeter
 
