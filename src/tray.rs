@@ -5,6 +5,7 @@ use crate::power;
 use crate::schedule::{self, PowerInputs, Rules, SunDay, Theme};
 use crate::settings::{self, Mode, Settings};
 use crate::switch;
+use crate::update;
 use chrono::{DateTime, Duration, Local, Timelike};
 use windows::Win32::Graphics::Dwm::{DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
@@ -172,6 +173,9 @@ pub fn run() {
             settings_note(st, hwnd, note);
             register_hotkey(st, hwnd);
             reconcile(st, hwnd);
+            if st.settings.updates.auto_check {
+                start_check(false, std::time::Duration::from_secs(60)); // let login and the network settle
+            }
             if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
                 open_settings(hwnd); // Sun mode can't run without a location: ask once at startup
             }
@@ -485,6 +489,7 @@ fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
     let change: Box<dyn Fn(&mut Settings)> = match cmd {
         Cmd::Toggle => return manual_toggle(st, hwnd),
         Cmd::Settings => return open_settings(hwnd),
+        Cmd::CheckUpdates => return start_check(true, std::time::Duration::ZERO),
         Cmd::Exit => return,
         Cmd::ModeSun => Box::new(|s| s.mode = Mode::Sun),
         Cmd::ModeSchedule => Box::new(|s| s.mode = Mode::Schedule),
@@ -521,6 +526,24 @@ fn save_change(st: &mut State, change: impl Fn(&mut Settings)) -> bool {
 }
 
 /// Spawns `duskshift.exe --settings` and lets it take the foreground.
+/// Set while an update check runs, so checks (and their dialogs) never overlap.
+static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits `delay`, then runs one update check, all on its own thread so its dialog never blocks
+/// the tray. A check already running wins; this one is dropped.
+fn start_check(manual: bool, delay: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
+        std::thread::sleep(delay);
+        if CHECKING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        update::check(manual);
+        CHECKING.store(false, Ordering::Release);
+        switch::trim_working_set();
+    });
+}
+
 fn open_settings(hwnd: HWND) {
     let Ok(exe) = std::env::current_exe() else { return balloon(hwnd, "Couldn't open settings.") };
     match std::process::Command::new(exe).arg("--settings").spawn() {

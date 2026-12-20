@@ -27,6 +27,7 @@ pub enum Cmd {
     OnTheGo,
     LightCharging,
     DarkSaver,
+    CheckUpdates,
 }
 
 const LIGHT_BASE: usize = 100;
@@ -46,6 +47,7 @@ impl Cmd {
             Cmd::OnTheGo => 9,
             Cmd::LightCharging => 10,
             Cmd::DarkSaver => 11,
+            Cmd::CheckUpdates => 12,
             Cmd::LightAt(i) => LIGHT_BASE + i,
             Cmd::DarkAt(i) => DARK_BASE + i,
         }
@@ -63,6 +65,7 @@ impl Cmd {
             9 => Cmd::OnTheGo,
             10 => Cmd::LightCharging,
             11 => Cmd::DarkSaver,
+            12 => Cmd::CheckUpdates,
             i if (LIGHT_BASE..LIGHT_BASE + light_steps().len()).contains(&i) => Cmd::LightAt(i - LIGHT_BASE),
             i if (DARK_BASE..DARK_BASE + dark_steps().len()).contains(&i) => Cmd::DarkAt(i - DARK_BASE),
             _ => return None,
@@ -119,6 +122,7 @@ const G_PLUG: u16 = 0xE945;
 const G_BATTERY: u16 = 0xE83F;
 const G_CHECK: u16 = 0xE73E;
 const G_CHEVRON: u16 = 0xE76C;
+const G_SYNC: u16 = 0xE895;
 
 enum Right {
     None,
@@ -296,6 +300,7 @@ pub fn show(m: &Model, hwnd: HWND) -> Option<Cmd> {
         if let Some(on) = m.rainmeter {
             add(root, Row::new(Some(G_GRID), "Switch Rainmeter", check(on)), Cmd::Rainmeter.id(), None, false);
         }
+        add(root, Row::new(Some(G_SYNC), "Check for updates", Right::None), Cmd::CheckUpdates.id(), None, false);
         add(root, Row::new(Some(G_GEAR), "Settings", Right::None), Cmd::Settings.id(), None, false);
         add(root, Row::new(Some(G_POWER), "Exit", Right::None), Cmd::Exit.id(), None, false);
 
@@ -475,7 +480,7 @@ mod tests {
         let all = [
             Cmd::Toggle, Cmd::ModeSun, Cmd::ModeSchedule, Cmd::ModeManual, Cmd::Wallpaper, Cmd::Rainmeter,
             Cmd::Settings, Cmd::Exit, Cmd::LightAt(0), Cmd::LightAt(12), Cmd::DarkAt(0), Cmd::DarkAt(15),
-            Cmd::OnTheGo, Cmd::LightCharging, Cmd::DarkSaver,
+            Cmd::OnTheGo, Cmd::LightCharging, Cmd::DarkSaver, Cmd::CheckUpdates,
         ];
         for c in all {
             assert_ne!(c.id(), 0, "0 means 'menu dismissed'");

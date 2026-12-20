@@ -132,6 +132,7 @@ export component Panel inherits Window {
     in-out property <bool> light-charging;
     in-out property <bool> dark-saver;
     in-out property <bool> on-the-go;
+    in-out property <bool> auto-update;
 
     callback changed();
     callback switch-now();
@@ -363,6 +364,14 @@ export component Panel inherits Window {
                         glyph: "\u{E7E8}";
                         title: "Start with Windows";
                         Switch { checked <=> root.autostart; toggled => { root.changed(); } }
+                    }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E895}";
+                        title: "Check for updates automatically";
+                        Switch { checked <=> root.auto-update; toggled => { root.changed(); } }
                     }
                 }
 

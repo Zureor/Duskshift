@@ -41,6 +41,7 @@ pub struct Form {
     pub light_charging: bool,
     pub dark_saver: bool,
     pub on_the_go: bool,
+    pub auto_update: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -92,6 +93,7 @@ pub fn apply_form(form: &Form, base: &Settings) -> Result<Settings, FormErrors> 
     s.power.light_when_charging = form.light_charging;
     s.power.dark_with_energy_saver = form.dark_saver;
     s.on_the_go.active = form.on_the_go; // `saved` belongs to the tray
+    s.updates.auto_check = form.auto_update; // `skipped` belongs to the update dialog
     if e == FormErrors::default() { Ok(s) } else { Err(e) }
 }
 
@@ -369,6 +371,7 @@ fn fill(ui: &Panel, s: &Settings) {
     ui.set_light_charging(s.power.light_when_charging);
     ui.set_dark_saver(s.power.dark_with_energy_saver);
     ui.set_on_the_go(s.on_the_go.active);
+    ui.set_auto_update(s.updates.auto_check);
     fill_thumbs(ui, s);
 }
 
@@ -401,6 +404,7 @@ fn form(ui: &Panel) -> Form {
         light_charging: ui.get_light_charging(),
         dark_saver: ui.get_dark_saver(),
         on_the_go: ui.get_on_the_go(),
+        auto_update: ui.get_auto_update(),
     }
 }
 
@@ -565,6 +569,7 @@ mod tests {
             light_charging: false,
             dark_saver: false,
             on_the_go: false,
+            auto_update: true,
         }
     }
 
@@ -614,6 +619,15 @@ mod tests {
         let (now, _) = settings::load(&path);
         assert_eq!(now.on_the_go.saved, Some(saved), "the tray's snapshot survives");
         assert!(now.wallpaper.enabled, "the panel's change is saved");
+    }
+
+    #[test]
+    fn apply_form_sets_auto_check() {
+        let mut base = Settings::default();
+        base.updates.skipped = Some("2.2.0".into());
+        let s = apply_form(&Form { auto_update: false, ..form() }, &base).unwrap();
+        assert!(!s.updates.auto_check);
+        assert_eq!(s.updates.skipped.as_deref(), Some("2.2.0"), "the skip is kept");
     }
 
     #[test]
