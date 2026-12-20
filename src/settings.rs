@@ -29,6 +29,22 @@ pub struct Settings {
     pub hotkey: Hotkey,
     pub power: Power,
     pub on_the_go: OnTheGo,
+    pub updates: Updates,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Updates {
+    /// Check GitHub for a newer release a minute after the tray starts.
+    pub auto_check: bool,
+    /// A version the user chose to skip; the automatic check stays quiet about it.
+    pub skipped: Option<String>,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self { auto_check: true, skipped: None }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -102,6 +118,7 @@ impl Default for Settings {
             hotkey: Hotkey::default(),
             power: Power::default(),
             on_the_go: OnTheGo::default(),
+            updates: Updates::default(),
         }
     }
 }
@@ -326,6 +343,60 @@ mod tests {
         assert_eq!(s.hotkey.combo, "Win+Shift+D");
         assert_eq!((s.rainmeter.light_layout.as_str(), s.rainmeter.dark_layout.as_str()), ("DuskLight", "DuskDark"));
         assert_eq!((s.sun.sunrise_offset_min, s.sun.sunset_offset_min), (0, 0));
+    }
+
+    #[test]
+    fn loads_a_2_1_1_file() {
+        // Every field 2.1.1 wrote, with non-default values, as 2.1.1 saved them.
+        let p = tmp("v211");
+        std::fs::write(&p, r#"mode = "sun"
+light_at = "06:30"
+dark_at = "20:15"
+start_with_windows = true
+
+[sun]
+lat = 23.8
+lon = 90.4
+sunrise_offset_min = 10
+sunset_offset_min = -20
+
+[wallpaper]
+enabled = true
+light = 'C:\day.jpg'
+dark = 'C:\night.jpg'
+
+[rainmeter]
+enabled = true
+light_layout = "Day"
+dark_layout = "Night"
+
+[hotkey]
+enabled = true
+combo = "Ctrl+Alt+T"
+"#).unwrap();
+        let (s, note) = load(&p);
+        assert_eq!(note, LoadNote::Ok);
+        assert_eq!(s.mode, Mode::Sun);
+        assert_eq!((s.light_at, s.dark_at), (NaiveTime::from_hms_opt(6, 30, 0).unwrap(), NaiveTime::from_hms_opt(20, 15, 0).unwrap()));
+        assert!(s.start_with_windows);
+        assert_eq!((s.sun.lat, s.sun.lon, s.sun.sunrise_offset_min, s.sun.sunset_offset_min), (Some(23.8), Some(90.4), 10, -20));
+        assert!(s.wallpaper.enabled);
+        assert_eq!((s.wallpaper.light, s.wallpaper.dark), (Some("C:\\day.jpg".into()), Some("C:\\night.jpg".into())));
+        assert!(s.rainmeter.enabled);
+        assert_eq!((s.rainmeter.light_layout.as_str(), s.rainmeter.dark_layout.as_str()), ("Day", "Night"));
+        assert!(s.hotkey.enabled);
+        assert_eq!(s.hotkey.combo, "Ctrl+Alt+T");
+        assert!(s.updates.auto_check, "update check defaults to on");
+        assert_eq!(s.updates.skipped, None);
+    }
+
+    #[test]
+    fn updates_round_trip() {
+        let p = tmp("updates");
+        let mut s = Settings::default();
+        s.updates = Updates { auto_check: false, skipped: Some("2.2.0".into()) };
+        save(&p, &s).unwrap();
+        assert_eq!(load(&p), (s, LoadNote::Ok));
     }
 
     #[test]

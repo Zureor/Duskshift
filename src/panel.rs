@@ -96,13 +96,15 @@ pub fn apply_form(form: &Form, base: &Settings) -> Result<Settings, FormErrors> 
 }
 
 /// Saves the panel's settings, except what only the tray writes: the values On the go saved before
-/// changing Windows. Our copy may predate them, and losing them would make On the go "restore"
-/// its own forced 60 Hz and Energy Saver.
+/// changing Windows, and the version the update dialog was told to skip. Our copy may predate
+/// them; losing the first would make On the go "restore" its own forced 60 Hz and Energy Saver.
 pub fn save_keeping_tray_state(path: &std::path::Path, mine: &Settings) -> Option<Settings> {
     settings::edit(path, mine, |file| {
         let saved = file.on_the_go.saved.take();
+        let skipped = file.updates.skipped.take();
         *file = mine.clone();
         file.on_the_go.saved = saved;
+        file.updates.skipped = skipped;
     })
 }
 
@@ -612,6 +614,23 @@ mod tests {
         let (now, _) = settings::load(&path);
         assert_eq!(now.on_the_go.saved, Some(saved), "the tray's snapshot survives");
         assert!(now.wallpaper.enabled, "the panel's change is saved");
+    }
+
+    #[test]
+    fn panel_save_keeps_the_skipped_version() {
+        let dir = std::env::temp_dir().join(format!("duskshift-panel-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let mut file = Settings::default();
+        file.updates.skipped = Some("2.2.0".into()); // saved by the update dialog
+        settings::save(&path, &file).unwrap();
+        let mut mine = Settings::default(); // the panel's copy predates the skip
+        mine.updates.auto_check = false;
+        save_keeping_tray_state(&path, &mine).unwrap();
+        let (now, _) = settings::load(&path);
+        assert_eq!(now.updates.skipped.as_deref(), Some("2.2.0"), "the skip survives");
+        assert!(!now.updates.auto_check, "the panel's change is saved");
     }
 
     #[test]
