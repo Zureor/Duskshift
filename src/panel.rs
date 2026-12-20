@@ -38,6 +38,9 @@ pub struct Form {
     pub rainmeter_on: bool,
     pub light_layout: String,
     pub dark_layout: String,
+    pub light_charging: bool,
+    pub dark_saver: bool,
+    pub on_the_go: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -86,7 +89,21 @@ pub fn apply_form(form: &Form, base: &Settings) -> Result<Settings, FormErrors> 
     s.rainmeter.enabled = form.rainmeter_on;
     s.rainmeter.light_layout = form.light_layout.clone();
     s.rainmeter.dark_layout = form.dark_layout.clone();
+    s.power.light_when_charging = form.light_charging;
+    s.power.dark_with_energy_saver = form.dark_saver;
+    s.on_the_go.active = form.on_the_go; // `saved` belongs to the tray
     if e == FormErrors::default() { Ok(s) } else { Err(e) }
+}
+
+/// Saves the panel's settings, except what only the tray writes: the values On the go saved before
+/// changing Windows. Our copy may predate them, and losing them would make On the go "restore"
+/// its own forced 60 Hz and Energy Saver.
+pub fn save_keeping_tray_state(path: &std::path::Path, mine: &Settings) -> Option<Settings> {
+    settings::edit(path, mine, |file| {
+        let saved = file.on_the_go.saved.take();
+        *file = mine.clone();
+        file.on_the_go.saved = saved;
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -164,7 +181,7 @@ pub fn run() {
                 ui.set_status(LOCKED.into()); // never save defaults over a file we couldn't read
                 return;
             }
-            let _ = settings::save(&path, &s);
+            let _ = save_keeping_tray_state(&path, &s);
             if send(WM_APP_RELOAD).is_none() {
                 let _ = settings::set_autostart(s.start_with_windows); // no tray to do it
             }
@@ -347,6 +364,9 @@ fn fill(ui: &Panel, s: &Settings) {
     ui.set_rainmeter_on(s.rainmeter.enabled);
     ui.set_light_layout(s.rainmeter.light_layout.as_str().into());
     ui.set_dark_layout(s.rainmeter.dark_layout.as_str().into());
+    ui.set_light_charging(s.power.light_when_charging);
+    ui.set_dark_saver(s.power.dark_with_energy_saver);
+    ui.set_on_the_go(s.on_the_go.active);
     fill_thumbs(ui, s);
 }
 
@@ -376,6 +396,9 @@ fn form(ui: &Panel) -> Form {
         rainmeter_on: ui.get_rainmeter_on(),
         light_layout: ui.get_light_layout().into(),
         dark_layout: ui.get_dark_layout().into(),
+        light_charging: ui.get_light_charging(),
+        dark_saver: ui.get_dark_saver(),
+        on_the_go: ui.get_on_the_go(),
     }
 }
 
@@ -537,6 +560,9 @@ mod tests {
             rainmeter_on: true,
             light_layout: "Day".into(),
             dark_layout: "Night".into(),
+            light_charging: false,
+            dark_saver: false,
+            on_the_go: false,
         }
     }
 
@@ -554,6 +580,38 @@ mod tests {
         assert_eq!((s.sun.lat, s.sun.lon), (None, None), "empty location stays unset");
         assert!(s.rainmeter.enabled);
         assert_eq!((s.rainmeter.light_layout.as_str(), s.rainmeter.dark_layout.as_str()), ("Day", "Night"));
+    }
+
+    #[test]
+    fn apply_form_keeps_on_the_go_saved() {
+        let saved = settings::Saved { scheme: "x".into(), threshold: 30, refresh_hz: Some(119) };
+        let mut base = Settings::default();
+        base.on_the_go = settings::OnTheGo { active: true, saved: Some(saved.clone()) };
+        let f = Form { on_the_go: false, light_charging: true, ..form() };
+        let s = apply_form(&f, &base).unwrap();
+        assert!(!s.on_the_go.active);
+        assert_eq!(s.on_the_go.saved, Some(saved));
+        assert!(s.power.light_when_charging && !s.power.dark_with_energy_saver);
+    }
+
+    #[test]
+    fn panel_save_keeps_what_the_tray_saved() {
+        let dir = std::env::temp_dir().join(format!("duskshift-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let saved = settings::Saved { scheme: "x".into(), threshold: 30, refresh_hz: Some(119) };
+        let mut file = Settings::default();
+        file.on_the_go = settings::OnTheGo { active: true, saved: Some(saved.clone()) };
+        settings::save(&path, &file).unwrap();
+        // The panel's copy predates the tray's snapshot.
+        let mut mine = Settings::default();
+        mine.on_the_go.active = true;
+        mine.wallpaper.enabled = true;
+        save_keeping_tray_state(&path, &mine).unwrap();
+        let (now, _) = settings::load(&path);
+        assert_eq!(now.on_the_go.saved, Some(saved), "the tray's snapshot survives");
+        assert!(now.wallpaper.enabled, "the panel's change is saved");
     }
 
     #[test]

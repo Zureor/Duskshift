@@ -129,6 +129,9 @@ export component Panel inherits Window {
     in-out property <bool> rainmeter-on;
     in-out property <string> light-layout;
     in-out property <string> dark-layout;
+    in-out property <bool> light-charging;
+    in-out property <bool> dark-saver;
+    in-out property <bool> on-the-go;
 
     callback changed();
     callback switch-now();
@@ -267,6 +270,26 @@ export component Panel inherits Window {
                         SpinBox { minimum: -120; maximum: 120; value <=> root.sunrise-off; edited => { root.changed(); } }
                         Text { text: "Sunset"; color: Theme.text2; font-size: 12px; vertical-alignment: center; }
                         SpinBox { minimum: -120; maximum: 120; value <=> root.sunset-off; edited => { root.changed(); } }
+                    }
+                }
+
+                Card {
+                    CardHeader {
+                        glyph: "\u{E945}";
+                        title: "Light while charging";
+                        subtitle: "These override the schedule";
+                        Switch { checked <=> root.light-charging; toggled => { root.changed(); } }
+                    }
+                    CardHeader {
+                        glyph: "\u{E83F}";
+                        title: "Dark with Energy Saver";
+                        Switch { checked <=> root.dark-saver; toggled => { root.changed(); } }
+                    }
+                    CardHeader {
+                        glyph: "\u{E804}";
+                        title: "On the go";
+                        subtitle: "Energy Saver on, dark mode, 60 Hz. Turning it off restores your previous settings.";
+                        Switch { checked <=> root.on-the-go; toggled => { root.changed(); } }
                     }
                 }
 
