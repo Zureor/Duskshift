@@ -24,6 +24,9 @@ pub enum Cmd {
     Exit,
     LightAt(usize),
     DarkAt(usize),
+    OnTheGo,
+    LightCharging,
+    DarkSaver,
 }
 
 const LIGHT_BASE: usize = 100;
@@ -40,6 +43,9 @@ impl Cmd {
             Cmd::Rainmeter => 6,
             Cmd::Settings => 7,
             Cmd::Exit => 8,
+            Cmd::OnTheGo => 9,
+            Cmd::LightCharging => 10,
+            Cmd::DarkSaver => 11,
             Cmd::LightAt(i) => LIGHT_BASE + i,
             Cmd::DarkAt(i) => DARK_BASE + i,
         }
@@ -54,6 +60,9 @@ impl Cmd {
             6 => Cmd::Rainmeter,
             7 => Cmd::Settings,
             8 => Cmd::Exit,
+            9 => Cmd::OnTheGo,
+            10 => Cmd::LightCharging,
+            11 => Cmd::DarkSaver,
             i if (LIGHT_BASE..LIGHT_BASE + light_steps().len()).contains(&i) => Cmd::LightAt(i - LIGHT_BASE),
             i if (DARK_BASE..DARK_BASE + dark_steps().len()).contains(&i) => Cmd::DarkAt(i - DARK_BASE),
             _ => return None,
@@ -87,6 +96,9 @@ pub struct Model {
     /// `None` hides the row.
     pub rainmeter: Option<bool>,
     pub hotkey_hint: Option<String>,
+    pub on_the_go: bool,
+    pub light_charging: bool,
+    pub dark_saver: bool,
 }
 
 pub enum SunInfo {
@@ -102,6 +114,9 @@ const G_PHOTO: u16 = 0xE91B;
 const G_GRID: u16 = 0xE8A9;
 const G_GEAR: u16 = 0xE713;
 const G_POWER: u16 = 0xE7E8;
+const G_CAR: u16 = 0xE804;
+const G_PLUG: u16 = 0xE945;
+const G_BATTERY: u16 = 0xE83F;
 const G_CHECK: u16 = 0xE73E;
 const G_CHEVRON: u16 = 0xE76C;
 
@@ -225,6 +240,8 @@ pub fn show(m: &Model, hwnd: HWND) -> Option<Cmd> {
         let (target, glyph) = if dark { ("Switch to light", G_SUN) } else { ("Switch to dark", G_MOON) };
         let hint = m.hotkey_hint.as_ref().map_or(Right::None, |h| Right::Text(h.encode_utf16().collect()));
         add(root, Row::new(Some(glyph), target, hint), Cmd::Toggle.id(), None, false);
+        let check = |on: bool| if on { Right::Check } else { Right::None };
+        add(root, Row::new(Some(G_CAR), "On the go", check(m.on_the_go)), Cmd::OnTheGo.id(), None, false);
         add(root, Row::sep(), 0, None, true);
 
         let mode_menu = CreatePopupMenu().ok()?;
@@ -271,9 +288,10 @@ pub fn show(m: &Model, hwnd: HWND) -> Option<Cmd> {
             },
             Mode::Manual => {}
         }
+        add(root, Row::new(Some(G_PLUG), "Light while charging", check(m.light_charging)), Cmd::LightCharging.id(), None, false);
+        add(root, Row::new(Some(G_BATTERY), "Dark with Energy Saver", check(m.dark_saver)), Cmd::DarkSaver.id(), None, false);
 
         add(root, Row::sep(), 0, None, true);
-        let check = |on: bool| if on { Right::Check } else { Right::None };
         add(root, Row::new(Some(G_PHOTO), "Change wallpaper", check(m.wallpaper)), Cmd::Wallpaper.id(), None, false);
         if let Some(on) = m.rainmeter {
             add(root, Row::new(Some(G_GRID), "Switch Rainmeter", check(on)), Cmd::Rainmeter.id(), None, false);
@@ -457,6 +475,7 @@ mod tests {
         let all = [
             Cmd::Toggle, Cmd::ModeSun, Cmd::ModeSchedule, Cmd::ModeManual, Cmd::Wallpaper, Cmd::Rainmeter,
             Cmd::Settings, Cmd::Exit, Cmd::LightAt(0), Cmd::LightAt(12), Cmd::DarkAt(0), Cmd::DarkAt(15),
+            Cmd::OnTheGo, Cmd::LightCharging, Cmd::DarkSaver,
         ];
         for c in all {
             assert_ne!(c.id(), 0, "0 means 'menu dismissed'");

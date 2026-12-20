@@ -455,6 +455,9 @@ fn menu_model(st: &State) -> menu::Model {
         wallpaper: s.wallpaper.enabled,
         rainmeter: switch::rainmeter_exe().map(|_| s.rainmeter.enabled),
         hotkey_hint: s.hotkey.enabled.then(|| s.hotkey.combo.clone()),
+        on_the_go: s.on_the_go.active,
+        light_charging: s.power.light_when_charging,
+        dark_saver: s.power.dark_with_energy_saver,
     }
 }
 
@@ -470,6 +473,9 @@ fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
         Cmd::DarkAt(i) => Box::new(move |s| s.dark_at = menu::dark_steps()[i]),
         Cmd::Wallpaper => Box::new(|s| s.wallpaper.enabled = !s.wallpaper.enabled),
         Cmd::Rainmeter => Box::new(|s| s.rainmeter.enabled = !s.rainmeter.enabled),
+        Cmd::OnTheGo => Box::new(|s| s.on_the_go.active = !s.on_the_go.active),
+        Cmd::LightCharging => Box::new(|s| s.power.light_when_charging = !s.power.light_when_charging),
+        Cmd::DarkSaver => Box::new(|s| s.power.dark_with_energy_saver = !s.power.dark_with_energy_saver),
     };
     if matches!(cmd, Cmd::ModeSun | Cmd::ModeSchedule | Cmd::ModeManual) {
         st.override_ = None; // picking a mode means "follow it now"
