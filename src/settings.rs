@@ -27,6 +27,34 @@ pub struct Settings {
     pub wallpaper: Wallpaper,
     pub rainmeter: Rainmeter,
     pub hotkey: Hotkey,
+    pub power: Power,
+    pub on_the_go: OnTheGo,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Power {
+    pub light_when_charging: bool,
+    pub dark_with_energy_saver: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct OnTheGo {
+    pub active: bool,
+    /// What On the go changed, saved before changing it; `None` while off.
+    pub saved: Option<Saved>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Saved {
+    /// Power scheme GUID whose Energy Saver threshold was changed.
+    pub scheme: String,
+    /// Its DC Energy Saver threshold before (percent).
+    pub threshold: u32,
+    /// The built-in screen's refresh rate before; `None` if it wasn't changed.
+    pub refresh_hz: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -72,6 +100,8 @@ impl Default for Settings {
             wallpaper: Wallpaper::default(),
             rainmeter: Rainmeter::default(),
             hotkey: Hotkey::default(),
+            power: Power::default(),
+            on_the_go: OnTheGo::default(),
         }
     }
 }
@@ -304,6 +334,26 @@ mod tests {
         save(&p, &Settings::default()).unwrap();
         assert_eq!(load(&p), (Settings::default(), LoadNote::Ok));
         assert!(std::fs::read_to_string(&p).unwrap().contains("light_at = \"07:00\""));
+    }
+
+    #[test]
+    fn old_file_loads_with_power_off() {
+        let p = tmp("oldpower");
+        std::fs::write(&p, "mode = \"schedule\"\nlight_at = \"05:00\"\n").unwrap();
+        let (s, _) = load(&p);
+        assert_eq!(s.power, Power::default());
+        assert!(!s.power.light_when_charging && !s.power.dark_with_energy_saver);
+        assert_eq!(s.on_the_go, OnTheGo::default());
+        assert!(!s.on_the_go.active && s.on_the_go.saved.is_none());
+    }
+
+    #[test]
+    fn on_the_go_round_trips() {
+        let p = tmp("otg");
+        let saved = Saved { scheme: "381b4222-f694-41f0-9685-ff5bb260df2e".into(), threshold: 30, refresh_hz: Some(119) };
+        let s = Settings { on_the_go: OnTheGo { active: true, saved: Some(saved) }, ..Settings::default() };
+        save(&p, &s).unwrap();
+        assert_eq!(load(&p), (s, LoadNote::Ok));
     }
 
     #[test]
