@@ -34,7 +34,7 @@ DuskShift combines all three, and it is built for laptops that already run heavy
 | **Tray app at idle** | ~0.6 MB private working set |
 | **CPU between switches** | 0%: no polling, it waits on timers and Windows messages |
 | **Settings panel** | a separate process that uses memory only while it is open |
-| **Network** | none: sunrise and sunset times are computed offline |
+| **Network** | one request to GitHub a minute after start, to check for updates (can be turned off); sunrise and sunset times are computed offline |
 | **Admin rights** | never needed |
 
 ## Features
@@ -51,6 +51,7 @@ DuskShift combines all three, and it is built for laptops that already run heavy
 - **Instant toggle:** left-click the tray icon, or press a global hotkey (default `Win+Shift+D`).
 - **Native Windows 11 look:** a Fluent tray menu and a Windows 11 style settings panel. Both follow the current theme.
 - **Recovers after sleep:** after sleep, a clock change or a reboot, it applies the theme you should have now.
+- **Update check:** a minute after it starts, DuskShift asks GitHub whether a newer version is out, and offers **Update now**, **Later** or **Skip this version**. Turn it off in Settings, or check any time from the tray menu.
 - **Plain-text settings** in `%APPDATA%\DuskShift\settings.toml`.
 
 <div align="center">
@@ -64,6 +65,10 @@ DuskShift combines all three, and it is built for laptops that already run heavy
 3. DuskShift appears in the tray. Right-click its icon and choose **Settings** to set it up.
 
 Prefer a portable app? Download **`duskshift.exe`** from the same release and run it from anywhere.
+The portable copy doesn't update itself: when a new version is out, it opens the download page instead.
+
+**Updating keeps your settings.** They live in `%APPDATA%\DuskShift`, which the installer never touches.
+If a version can't read the file (for example after going back to an older version), the file is kept as `settings.toml.bak` and defaults load.
 
 > [!NOTE]
 > The exe isn't code-signed yet, so Windows SmartScreen may warn you the first time.
