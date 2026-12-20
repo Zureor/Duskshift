@@ -72,6 +72,26 @@ fn shifted<Tz: TimeZone>(
     }
 }
 
+/// The power state the rules look at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PowerInputs {
+    pub on_ac: bool,
+    pub energy_saver: bool,
+    pub on_the_go: bool,
+}
+
+/// The theme the power rules demand, highest priority first: charging, On the go, Energy Saver.
+/// `None` lets the schedule decide.
+pub fn power_theme(light_when_charging: bool, dark_with_energy_saver: bool, p: PowerInputs) -> Option<Theme> {
+    if light_when_charging && p.on_ac {
+        Some(Theme::Light)
+    } else if p.on_the_go || (dark_with_energy_saver && p.energy_saver) {
+        Some(Theme::Dark)
+    } else {
+        None
+    }
+}
+
 pub fn desired_theme<Tz: TimeZone>(rules: &Rules, now: &DateTime<Tz>) -> Theme {
     match *rules {
         Rules::Schedule { light_at, dark_at } => {
@@ -139,6 +159,17 @@ mod tests {
     use super::*;
     use chrono::{Duration, FixedOffset, Utc};
     use chrono_tz::Europe::{London, Oslo};
+
+    #[test]
+    fn power_rule_order() {
+        let p = |on_ac, energy_saver, on_the_go| PowerInputs { on_ac, energy_saver, on_the_go };
+        assert_eq!(power_theme(true, true, p(true, true, true)), Some(Theme::Light));
+        assert_eq!(power_theme(false, true, p(true, true, true)), Some(Theme::Dark));
+        assert_eq!(power_theme(true, true, p(false, true, false)), Some(Theme::Dark));
+        assert_eq!(power_theme(true, false, p(false, true, false)), None);
+        assert_eq!(power_theme(false, false, p(false, false, true)), Some(Theme::Dark));
+        assert_eq!(power_theme(true, true, p(false, false, false)), None);
+    }
 
     fn t(h: u32, m: u32) -> NaiveTime {
         NaiveTime::from_hms_opt(h, m, 0).unwrap()
