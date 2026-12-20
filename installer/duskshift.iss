@@ -34,7 +34,9 @@ Name: "{autodesktop}\DuskShift"; Filename: "{app}\duskshift.exe"; Tasks: desktop
 Filename: "{app}\duskshift.exe"; Description: "Start DuskShift"; Flags: nowait postinstall
 
 [UninstallRun]
-; Stop the tray and settings panel so the exe can be removed, then drop the autostart entry.
+; Put back the refresh rate and Energy Saver setting if On the go is on, stop the tray and settings
+; panel so the exe can be removed, then drop the autostart entry.
+Filename: "{app}\duskshift.exe"; Parameters: "--restore-on-the-go"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreOnTheGo"
 Filename: "taskkill.exe"; Parameters: "/f /im duskshift.exe"; Flags: runhidden; RunOnceId: "StopApp"
 Filename: "reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v DuskShift /f"; Flags: runhidden; RunOnceId: "DropAutostart"
 

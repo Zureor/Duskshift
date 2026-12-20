@@ -12,5 +12,21 @@ fn main() {
     if std::env::args().any(|a| a == "--settings") {
         return panel::run();
     }
+    if std::env::args().any(|a| a == "--restore-on-the-go") {
+        return restore_on_the_go(); // used by the uninstaller
+    }
     tray::run();
+}
+
+/// Puts back what On the go changed, and turns it off. Does nothing if it saved nothing.
+fn restore_on_the_go() {
+    let path = settings::default_path();
+    let (s, _) = settings::load(&path);
+    if let Some(saved) = &s.on_the_go.saved {
+        power::restore(saved);
+        let _ = settings::edit(&path, &s, |s| {
+            s.on_the_go.active = false;
+            s.on_the_go.saved = None;
+        });
+    }
 }
