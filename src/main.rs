@@ -7,6 +7,7 @@ mod schedule;
 mod settings;
 mod switch;
 mod tray;
+mod update;
 
 fn main() {
     if std::env::args().any(|a| a == "--settings") {
