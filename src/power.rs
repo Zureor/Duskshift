@@ -28,6 +28,11 @@ pub fn pick_rate(rates: &[u32], target: u32) -> Option<u32> {
     rates.iter().copied().filter(|&r| r <= target).max()
 }
 
+/// The rate On the go wants: about 60 Hz on battery, the rate from before while plugged in.
+pub fn target_rate(rates: &[u32], before: u32, on_ac: bool) -> Option<u32> {
+    if on_ac { Some(before) } else { pick_rate(rates, TARGET_HZ) }
+}
+
 /// What On the go is about to change. Changes nothing.
 pub fn snapshot() -> Saved {
     let scheme = active_scheme().unwrap_or_default();
@@ -40,20 +45,19 @@ pub fn snapshot() -> Saved {
     Saved { scheme: format!("{scheme:?}"), threshold, refresh_hz }
 }
 
-/// Energy Saver always on (on battery) and the built-in screen at about 60 Hz. Only changes what
-/// isn't already so. `false` if the refresh rate was wanted but couldn't be set.
-pub fn force(saved: &Saved) -> bool {
+/// Energy Saver always on (on battery), and the built-in screen at about 60 Hz on battery or its
+/// usual rate while plugged in. Only changes what isn't already so. `false` if the refresh rate
+/// was wanted but couldn't be set.
+pub fn force(saved: &Saved, on_ac: bool) -> bool {
     if let Ok(scheme) = GUID::try_from(saved.scheme.as_str()) {
         if read_threshold(&scheme) != Some(100) {
             write_threshold(&scheme, 100);
         }
     }
-    if saved.refresh_hz.is_none() {
-        return true;
-    }
+    let Some(before) = saved.refresh_hz else { return true };
     let Some(dev) = builtin_screen() else { return false };
     let Some(cur) = current_mode(&dev) else { return false };
-    match pick_rate(&rates(&dev, &cur), TARGET_HZ) {
+    match target_rate(&rates(&dev, &cur), before, on_ac) {
         Some(hz) if hz == cur.dmDisplayFrequency => true,
         Some(hz) => set_rate(&dev, cur, hz),
         None => false,
@@ -173,6 +177,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_rate_is_low_on_battery_and_normal_when_plugged_in() {
+        let rates = [48, 60, 119];
+        assert_eq!(target_rate(&rates, 119, false), Some(60), "on battery: about 60 Hz");
+        assert_eq!(target_rate(&rates, 119, true), Some(119), "plugged in: the rate from before");
+        assert_eq!(target_rate(&[119], 119, false), None, "nothing at or under 60");
+    }
+
+    #[test]
     fn pick_rate_takes_highest_at_or_under_target() {
         assert_eq!(pick_rate(&[48, 59, 60, 119], 60), Some(60));
         assert_eq!(pick_rate(&[59, 119], 60), Some(59));
@@ -187,7 +199,7 @@ mod tests {
         let hz = || builtin_screen().and_then(|d| current_mode(&d)).map(|m| m.dmDisplayFrequency);
         let s = snapshot();
         assert!(s.refresh_hz.is_some(), "no built-in screen with a rate at or under 60 Hz");
-        assert!(force(&s));
+        assert!(force(&s, false));
         assert_eq!(snapshot().threshold, 100);
         assert!(hz().unwrap() <= TARGET_HZ);
         assert!(restore(&s));

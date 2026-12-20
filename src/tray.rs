@@ -353,7 +353,7 @@ fn sync_on_the_go(st: &mut State, hwnd: HWND) {
 }
 
 fn force_on_the_go(st: &mut State, hwnd: HWND, saved: &settings::Saved) {
-    let refresh_skipped = saved.refresh_hz.is_none() || !power::force(saved);
+    let refresh_skipped = saved.refresh_hz.is_none() || !power::force(saved, ON_AC.get());
     if refresh_skipped && st.notices.once(Notice::Refresh) {
         balloon(hwnd, "On the go couldn't set the screen to 60 Hz. Energy Saver and dark mode are on.");
     }

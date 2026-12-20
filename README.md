@@ -46,7 +46,7 @@ DuskShift combines all three, and it is built for laptops that already run heavy
 - **Flips both themes:** the app theme (apps, including File Explorer) and the system theme (taskbar, Start).
 - **Wallpaper per theme:** pick one image for light and one for dark. Changes cross-fade (with Windows animation effects on).
 - **Power rules:** "Light while charging" and "Dark with Energy Saver" override the schedule while they apply.
-- **On the go:** one switch turns on Energy Saver, dark mode and 60 Hz on the laptop screen. Turning it off (or exiting DuskShift) puts Energy Saver and the refresh rate back the way they were.
+- **On the go:** one switch turns on Energy Saver, dark mode and 60 Hz on the laptop screen (on battery only; plugged in, the screen keeps its usual rate). Turning it off (or exiting DuskShift) puts Energy Saver and the refresh rate back the way they were.
 - **Rainmeter layouts:** loads your `DuskLight` / `DuskDark` layouts, or any layouts you choose.
 - **Instant toggle:** left-click the tray icon, or press a global hotkey (default `Win+Shift+D`).
 - **Native Windows 11 look:** a Fluent tray menu and a Windows 11 style settings panel. Both follow the current theme.
