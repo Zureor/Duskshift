@@ -1,7 +1,8 @@
 //! Tray process: hidden window, notify icon, reconcile loop. Sleeps in GetMessageW between events.
 
 use crate::menu::{self, Cmd, SunInfo};
-use crate::schedule::{self, Rules, SunDay, Theme};
+use crate::power;
+use crate::schedule::{self, PowerInputs, Rules, SunDay, Theme};
 use crate::settings::{self, Mode, Settings};
 use crate::switch;
 use chrono::{DateTime, Duration, Local, Timelike};
@@ -13,8 +14,8 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
-use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::Power::{GetSystemPowerStatus, POWERBROADCAST_SETTING, RegisterPowerSettingNotification, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::*;
@@ -39,6 +40,7 @@ pub enum Notice {
     Theme,
     Wallpaper,
     Settings,
+    Refresh,
 }
 
 /// Which notices were already shown this session.
@@ -64,6 +66,8 @@ pub struct State {
     pub next: Option<DateTime<Local>>,
     pub hotkey_failed: bool,
     pub last_wallpaper: Option<PathBuf>,
+    /// Power inputs the theme was last decided with; a change clears the override.
+    pub power: PowerInputs,
     notices: Notices,
     /// The file exists but couldn't be read: never save defaults over it.
     save_blocked: bool,
@@ -107,6 +111,11 @@ thread_local! {
     static PACKED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     /// The shell's "TaskbarCreated" message id, kept outside the state so it's never missed.
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Latest power notifications, kept outside the state so none is lost while it's busy.
+    static ON_AC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Energy Saver (24H2+) and the older Battery Saver signal; on if either says so.
+    static ENERGY_SAVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BATTERY_SAVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -132,7 +141,13 @@ pub fn run() {
         ) else {
             return;
         };
-        let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut sps).is_ok() {
+            ON_AC.set(sps.ACLineStatus != 0); // 1 online, 255 unknown (treated as plugged in)
+        }
+        for g in [GUID_CONSOLE_DISPLAY_STATE, GUID_ACDC_POWER_SOURCE, power::GUID_ENERGY_SAVER_STATUS, GUID_POWER_SAVING_STATUS] {
+            let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &g, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
 
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         let (settings, note) = settings::load(&settings::default_path());
@@ -143,6 +158,7 @@ pub fn run() {
             next: None,
             hotkey_failed: false,
             last_wallpaper: switch::current_wallpaper(),
+            power: PowerInputs::default(),
             notices: Notices::default(),
             save_blocked: note == settings::LoadNote::Unreadable,
             icon: HICON::default(),
@@ -202,7 +218,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 PBT_APMRESUMEAUTOMATIC => true,
                 PBT_POWERSETTINGCHANGE => unsafe {
                     let pbs = &*(lp.0 as *const POWERBROADCAST_SETTING);
-                    pbs.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && pbs.Data[0] != 0
+                    let v = (pbs.DataLength >= 4).then(|| pbs.Data.as_ptr().cast::<u32>().read_unaligned());
+                    match (pbs.PowerSetting, v) {
+                        (g, _) if g == GUID_CONSOLE_DISPLAY_STATE => pbs.Data[0] != 0,
+                        (g, Some(v)) if g == GUID_ACDC_POWER_SOURCE => ON_AC.replace(v == 0) != (v == 0),
+                        (g, Some(v)) if g == power::GUID_ENERGY_SAVER_STATUS => ENERGY_SAVER.replace(v > 0) != (v > 0),
+                        (g, Some(v)) if g == GUID_POWER_SAVING_STATUS => BATTERY_SAVER.replace(v > 0) != (v > 0),
+                        _ => false,
+                    }
                 },
                 _ => false,
             };
@@ -237,31 +260,90 @@ pub fn reconcile(st: &mut State, hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), TIMER_SWITCH);
     }
     st.next = None;
-    if let Some(rules) = st.settings.rules() {
-        let now = Local::now();
-        if st.override_.is_some_and(|(_, until)| now >= until) {
-            st.override_ = None;
-        }
-        let desired = st.override_.map(|o| o.0).unwrap_or_else(|| schedule::desired_theme(&rules, &now));
+    sync_on_the_go(st, hwnd);
+    let inputs = PowerInputs {
+        on_ac: ON_AC.get(),
+        energy_saver: ENERGY_SAVER.get() || BATTERY_SAVER.get(),
+        on_the_go: st.settings.on_the_go.active,
+    };
+    if inputs != st.power {
+        st.power = inputs;
+        st.override_ = None; // plugging in, Energy Saver or On the go: the rules decide again
+    }
+    let now = Local::now();
+    if st.override_.is_some_and(|(_, until)| now >= until) {
+        st.override_ = None;
+    }
+    let rules = st.settings.rules();
+    let scheduled = rules.as_ref().map(|r| schedule::desired_theme(r, &now));
+    match pick(st.override_.map(|o| o.0), power_rule(st), scheduled) {
+        Some(theme) => apply(st, hwnd, theme),
+        None => sync_wallpaper(st, hwnd),
+    }
+    if let Some(rules) = rules {
         let next = schedule::next_switch(&rules, &now);
-        apply(st, hwnd, desired);
         // +500 ms so a timer that fires a little early still lands after the switch instant.
         let ms = ((next - now).num_milliseconds() + 500).clamp(1000, 24 * 3600 * 1000);
         unsafe {
             SetTimer(Some(hwnd), TIMER_SWITCH, ms as u32, None);
         }
         st.next = Some(next);
-    } else {
-        sync_wallpaper(st, hwnd);
     }
     update_icon(st, hwnd);
+}
+
+/// The theme to show: a manual override, else a power rule, else the schedule.
+fn pick(override_: Option<Theme>, power: Option<Theme>, schedule: Option<Theme>) -> Option<Theme> {
+    override_.or(power).or(schedule)
+}
+
+fn power_rule(st: &State) -> Option<Theme> {
+    let p = &st.settings.power;
+    schedule::power_theme(p.light_when_charging, p.dark_with_energy_saver, st.power)
+}
+
+/// How long a manual theme holds: until the next scheduled switch, or, with no schedule but a
+/// power rule in charge, until the power inputs change. `None`: nothing to hold against.
+fn override_until(st: &State) -> Option<DateTime<Local>> {
+    let now = Local::now();
+    match st.settings.rules() {
+        Some(rules) => Some(schedule::next_switch(&rules, &now)),
+        None => power_rule(st).map(|_| now + Duration::days(3650)),
+    }
+}
+
+/// Makes Windows match `on_the_go`: saves what it changes before changing it, and puts it back
+/// when it's turned off.
+fn sync_on_the_go(st: &mut State, hwnd: HWND) {
+    let otg = st.settings.on_the_go.clone();
+    match (otg.active, otg.saved) {
+        (true, None) => {
+            let snap = power::snapshot();
+            let keep = snap.clone();
+            save_change(st, move |s| s.on_the_go.saved = Some(keep.clone()));
+            force_on_the_go(st, hwnd, &snap);
+        }
+        (true, Some(saved)) => force_on_the_go(st, hwnd, &saved),
+        (false, Some(saved)) => {
+            power::restore(&saved);
+            save_change(st, |s| s.on_the_go.saved = None);
+        }
+        (false, None) => {}
+    }
+}
+
+fn force_on_the_go(st: &mut State, hwnd: HWND, saved: &settings::Saved) {
+    let refresh_skipped = saved.refresh_hz.is_none() || !power::force(saved);
+    if refresh_skipped && st.notices.once(Notice::Refresh) {
+        balloon(hwnd, "On the go couldn't set the screen to 60 Hz. Energy Saver and dark mode are on.");
+    }
 }
 
 pub fn manual_toggle(st: &mut State, hwnd: HWND) {
     let target = switch::read_theme().0.flip();
     apply(st, hwnd, target);
-    if let Some(rules) = st.settings.rules() {
-        st.override_ = Some((target, schedule::next_switch(&rules, &Local::now())));
+    if let Some(until) = override_until(st) {
+        st.override_ = Some((target, until));
     }
     update_icon(st, hwnd);
 }
@@ -286,8 +368,8 @@ fn external_change(st: &mut State, hwnd: HWND) {
         return; // accent/transparency change, or our own
     }
     st.last_theme = now_theme;
-    if let Some(rules) = st.settings.rules() {
-        st.override_ = Some((now_theme.0, schedule::next_switch(&rules, &Local::now())));
+    if let Some(until) = override_until(st) {
+        st.override_ = Some((now_theme.0, until));
     }
     update_icon(st, hwnd);
 }
@@ -392,16 +474,20 @@ fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
     if matches!(cmd, Cmd::ModeSun | Cmd::ModeSchedule | Cmd::ModeManual) {
         st.override_ = None; // picking a mode means "follow it now"
     }
-    // Apply the one change to the file as it is now: the panel may have saved since our last reload,
-    // and saving our copy whole would undo those edits.
+    save_change(st, change);
+    reconcile(st, hwnd);
+    if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
+        open_settings(hwnd); // Sun mode needs a location first
+    }
+}
+
+/// Applies one change to the file as it is now (the panel may have saved since our last reload,
+/// and saving our copy whole would undo those edits), and to what we hold.
+fn save_change(st: &mut State, change: impl Fn(&mut Settings)) {
     let edited = (!st.save_blocked).then(|| settings::edit(&settings::default_path(), &st.settings, &change)).flatten();
     match edited {
         Some(s) => st.settings = s,
         None => change(&mut st.settings), // can't save right now: change only what we hold
-    }
-    reconcile(st, hwnd);
-    if st.settings.mode == Mode::Sun && st.settings.rules().is_none() {
-        open_settings(hwnd); // Sun mode needs a location first
     }
 }
 
@@ -431,6 +517,13 @@ fn register_hotkey(st: &mut State, hwnd: HWND) {
 }
 
 fn exit(hwnd: HWND) {
+    // Never leave the machine at 60 Hz with Energy Saver forced once DuskShift is gone.
+    with_state(|st| {
+        if st.settings.on_the_go.active {
+            save_change(st, |s| s.on_the_go.active = false);
+            sync_on_the_go(st, hwnd);
+        }
+    });
     unsafe {
         let nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -440,6 +533,9 @@ fn exit(hwnd: HWND) {
 
 fn tooltip(st: &State) -> String {
     let theme = if st.last_theme.0 == Theme::Dark { "Dark" } else { "Light" };
+    if st.override_.is_none() && power_rule(st).is_some() {
+        return format!("DuskShift \u{2014} {theme} (power rule)");
+    }
     match st.next {
         Some(n) => format!("DuskShift \u{2014} {theme} until {}", n.format("%H:%M")),
         None => format!("DuskShift \u{2014} {theme} (manual)"),
@@ -602,6 +698,15 @@ mod tests {
         assert_eq!(requeue(WM_TIMER), Some(WM_APP_RECONCILE));
         assert_eq!(requeue(WM_TIMECHANGE), Some(WM_APP_RECONCILE));
         assert_eq!(requeue(WM_SETTINGCHANGE), None, "usually our own broadcast");
+    }
+
+    #[test]
+    fn pick_prefers_override_then_power_then_schedule() {
+        use Theme::{Dark as D, Light as L};
+        assert_eq!(pick(Some(L), Some(D), Some(D)), Some(L));
+        assert_eq!(pick(None, Some(D), Some(L)), Some(D));
+        assert_eq!(pick(None, None, Some(L)), Some(L));
+        assert_eq!(pick(None, None, None), None);
     }
 
     #[test]
