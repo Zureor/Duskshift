@@ -60,15 +60,20 @@ pub fn force(saved: &Saved) -> bool {
     }
 }
 
-/// Puts back what `snapshot` saw.
-pub fn restore(saved: &Saved) {
+/// Puts back what `snapshot` saw. `false` if the refresh rate couldn't be put back yet (the
+/// built-in screen is off, e.g. lid closed): call again later.
+pub fn restore(saved: &Saved) -> bool {
     if let Ok(scheme) = GUID::try_from(saved.scheme.as_str()) {
-        write_threshold(&scheme, saved.threshold);
-    }
-    if let (Some(hz), Some(dev)) = (saved.refresh_hz, builtin_screen()) {
-        if let Some(cur) = current_mode(&dev).filter(|c| c.dmDisplayFrequency != hz) {
-            set_rate(&dev, cur, hz);
+        if read_threshold(&scheme) != Some(saved.threshold) {
+            write_threshold(&scheme, saved.threshold);
         }
+    }
+    let Some(hz) = saved.refresh_hz else { return true };
+    let Some(dev) = builtin_screen() else { return false };
+    match current_mode(&dev) {
+        Some(cur) if cur.dmDisplayFrequency == hz => true,
+        Some(cur) => set_rate(&dev, cur, hz),
+        None => false,
     }
 }
 
@@ -185,7 +190,7 @@ mod tests {
         assert!(force(&s));
         assert_eq!(snapshot().threshold, 100);
         assert!(hz().unwrap() <= TARGET_HZ);
-        restore(&s);
+        assert!(restore(&s));
         assert_eq!(snapshot().threshold, s.threshold);
         assert_eq!(hz(), s.refresh_hz);
     }

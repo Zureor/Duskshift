@@ -68,6 +68,8 @@ pub struct State {
     pub last_wallpaper: Option<PathBuf>,
     /// Power inputs the theme was last decided with; a change clears the override.
     pub power: PowerInputs,
+    /// What the power rules decided last (`rule_key`); a change clears the override.
+    rule: (Option<Theme>, bool),
     notices: Notices,
     /// The file exists but couldn't be read: never save defaults over it.
     save_blocked: bool,
@@ -90,7 +92,7 @@ fn requeue(msg: u32) -> Option<u32> {
     match msg {
         WM_APP_RELOAD => Some(WM_APP_RELOAD),
         WM_APP_TOGGLE | WM_HOTKEY | WM_APP_TRAY => Some(WM_APP_TOGGLE),
-        WM_POWERBROADCAST | WM_TIMER | WM_TIMECHANGE | WM_APP_RECONCILE => Some(WM_APP_RECONCILE),
+        WM_POWERBROADCAST | WM_TIMER | WM_TIMECHANGE | WM_DISPLAYCHANGE | WM_APP_RECONCILE => Some(WM_APP_RECONCILE),
         _ => None,
     }
 }
@@ -159,6 +161,7 @@ pub fn run() {
             hotkey_failed: false,
             last_wallpaper: switch::current_wallpaper(),
             power: PowerInputs::default(),
+            rule: (None, false),
             notices: Notices::default(),
             save_blocked: note == settings::LoadNote::Unreadable,
             icon: HICON::default(),
@@ -212,7 +215,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_RELOAD => run_or_requeue(hwnd, msg, |st| reload(st, hwnd)),
         WM_APP_GET_STATE => return LRESULT(PACKED.get()),
         WM_TIMER if wp.0 == TIMER_SWITCH => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
-        WM_TIMECHANGE | WM_APP_RECONCILE => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
+        WM_TIMECHANGE | WM_DISPLAYCHANGE | WM_APP_RECONCILE => run_or_requeue(hwnd, msg, |st| reconcile(st, hwnd)),
         WM_POWERBROADCAST => {
             let resumed = match wp.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => true,
@@ -266,9 +269,12 @@ pub fn reconcile(st: &mut State, hwnd: HWND) {
         energy_saver: ENERGY_SAVER.get() || BATTERY_SAVER.get(),
         on_the_go: st.settings.on_the_go.active,
     };
-    if inputs != st.power {
-        st.power = inputs;
-        st.override_ = None; // plugging in, Energy Saver or On the go: the rules decide again
+    st.power = inputs;
+    let p = &st.settings.power;
+    let key = rule_key(p.light_when_charging, p.dark_with_energy_saver, inputs);
+    if key != st.rule {
+        st.rule = key;
+        st.override_ = None; // the power rules now say something else: they decide again
     }
     let now = Local::now();
     if st.override_.is_some_and(|(_, until)| now >= until) {
@@ -297,6 +303,12 @@ fn pick(override_: Option<Theme>, power: Option<Theme>, schedule: Option<Theme>)
     override_.or(power).or(schedule)
 }
 
+/// What the power rules say, and whether On the go is on. Raw inputs aren't enough: with both
+/// toggles off, unplugging must not cancel a manual toggle (it didn't before power rules).
+fn rule_key(light_when_charging: bool, dark_with_energy_saver: bool, p: PowerInputs) -> (Option<Theme>, bool) {
+    (schedule::power_theme(light_when_charging, dark_with_energy_saver, p), p.on_the_go)
+}
+
 fn power_rule(st: &State) -> Option<Theme> {
     let p = &st.settings.power;
     schedule::power_theme(p.light_when_charging, p.dark_with_energy_saver, st.power)
@@ -320,13 +332,21 @@ fn sync_on_the_go(st: &mut State, hwnd: HWND) {
         (true, None) => {
             let snap = power::snapshot();
             let keep = snap.clone();
-            save_change(st, move |s| s.on_the_go.saved = Some(keep.clone()));
-            force_on_the_go(st, hwnd, &snap);
+            // Change nothing unless the originals are on disk: otherwise a later reload could lose
+            // them and On the go would "restore" its own forced values.
+            if save_change(st, move |s| s.on_the_go.saved = Some(keep.clone())) {
+                force_on_the_go(st, hwnd, &snap);
+            } else {
+                st.settings.on_the_go.saved = None;
+            }
         }
         (true, Some(saved)) => force_on_the_go(st, hwnd, &saved),
         (false, Some(saved)) => {
-            power::restore(&saved);
-            save_change(st, |s| s.on_the_go.saved = None);
+            // The built-in screen may be off (lid closed): keep `saved` and retry on the next
+            // reconcile (display changes trigger one) until the refresh rate is back.
+            if power::restore(&saved) {
+                save_change(st, |s| s.on_the_go.saved = None);
+            }
         }
         (false, None) => {}
     }
@@ -489,12 +509,15 @@ fn handle(st: &mut State, hwnd: HWND, cmd: Cmd) {
 
 /// Applies one change to the file as it is now (the panel may have saved since our last reload,
 /// and saving our copy whole would undo those edits), and to what we hold.
-fn save_change(st: &mut State, change: impl Fn(&mut Settings)) {
+/// `true` if the change reached the file.
+fn save_change(st: &mut State, change: impl Fn(&mut Settings)) -> bool {
     let edited = (!st.save_blocked).then(|| settings::edit(&settings::default_path(), &st.settings, &change)).flatten();
+    let saved = edited.is_some();
     match edited {
         Some(s) => st.settings = s,
         None => change(&mut st.settings), // can't save right now: change only what we hold
     }
+    saved
 }
 
 /// Spawns `duskshift.exe --settings` and lets it take the foreground.
@@ -713,6 +736,19 @@ mod tests {
         assert_eq!(pick(None, Some(D), Some(L)), Some(D));
         assert_eq!(pick(None, None, Some(L)), Some(L));
         assert_eq!(pick(None, None, None), None);
+    }
+
+    #[test]
+    fn override_clears_only_when_the_power_decision_changes() {
+        let p = |on_ac, energy_saver, on_the_go| PowerInputs { on_ac, energy_saver, on_the_go };
+        // Both toggles off: unplugging or Energy Saver changes nothing (behaviour as before the update).
+        assert_eq!(rule_key(false, false, p(true, false, false)), rule_key(false, false, p(false, true, false)));
+        // "Light while charging" on: unplugging changes the decision.
+        assert_ne!(rule_key(true, false, p(true, false, false)), rule_key(true, false, p(false, false, false)));
+        // Turning a toggle on while it applies changes the decision.
+        assert_ne!(rule_key(false, false, p(true, false, false)), rule_key(true, false, p(true, false, false)));
+        // On the go flipping counts even while charging keeps the theme light.
+        assert_ne!(rule_key(true, false, p(true, false, false)), rule_key(true, false, p(true, false, true)));
     }
 
     #[test]

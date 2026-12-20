@@ -23,10 +23,12 @@ fn restore_on_the_go() {
     let path = settings::default_path();
     let (s, _) = settings::load(&path);
     if let Some(saved) = &s.on_the_go.saved {
-        power::restore(saved);
+        let done = power::restore(saved);
         let _ = settings::edit(&path, &s, |s| {
             s.on_the_go.active = false;
-            s.on_the_go.saved = None;
+            if done {
+                s.on_the_go.saved = None; // else a later DuskShift start finishes the job
+            }
         });
     }
 }
