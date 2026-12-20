@@ -2,6 +2,7 @@
 
 mod menu;
 mod panel;
+mod power;
 mod schedule;
 mod settings;
 mod switch;
