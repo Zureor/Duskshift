@@ -16,7 +16,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SendMessageTimeoutW,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SendMessageTimeoutW,
     SW_SHOWNORMAL, SystemParametersInfoW, WM_SETTINGCHANGE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -81,7 +82,7 @@ pub fn apply_wallpaper(path: &Path) -> Result<(), WallpaperError> {
             SendMessageTimeoutW(progman, 0x52C, WPARAM(0), LPARAM(0), SMTO_NORMAL, 500, None);
         }
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let r = CoCreateInstance::<_, IActiveDesktop>(&ACTIVE_DESKTOP, None, CLSCTX_INPROC_SERVER).and_then(|ad| {
+        let _ = CoCreateInstance::<_, IActiveDesktop>(&ACTIVE_DESKTOP, None, CLSCTX_INPROC_SERVER).and_then(|ad| {
             let wide = HSTRING::from(path.as_os_str());
             ad.SetWallpaper(PCWSTR(wide.as_ptr()), 0).ok()?;
             let _ = ad.ApplyChanges(AD_APPLY_ALL_FORCE_BUFFERED); // E_FAIL on Win11 (no HTML desktop), but it applies
@@ -90,8 +91,22 @@ pub fn apply_wallpaper(path: &Path) -> Result<(), WallpaperError> {
         if init.is_ok() {
             CoUninitialize();
         }
-        r.map_err(WallpaperError::Api)
+        // The fade can report success and change nothing (seen in a long-running tray). Check, and
+        // fall back to the plain snap so the cache in the tray never records a wallpaper that isn't there.
+        if is_current(path) {
+            return Ok(());
+        }
+        let wide = HSTRING::from(path.as_os_str());
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+        .map_err(WallpaperError::Api)?;
+        if is_current(path) { Ok(()) } else { Err(WallpaperError::Api(windows::core::Error::from_thread())) }
     }
+}
+
+fn is_current(path: &Path) -> bool {
+    current_wallpaper().is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
 }
 
 use active_desktop::IActiveDesktop;
@@ -111,7 +126,9 @@ mod active_desktop {
 #[test]
 #[ignore] // manual: DUSKSHIFT_WP=<image> cargo test fade_demo -- --ignored
 fn fade_demo() {
-    apply_wallpaper(Path::new(&std::env::var("DUSKSHIFT_WP").unwrap())).unwrap();
+    let p = std::path::PathBuf::from(std::env::var("DUSKSHIFT_WP").unwrap());
+    apply_wallpaper(&p).unwrap();
+    assert!(is_current(&p), "Ok must mean Windows now shows this wallpaper");
 }
 
 /// The wallpaper path Windows currently reports, if any.
