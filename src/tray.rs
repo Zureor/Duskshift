@@ -525,7 +525,6 @@ fn save_change(st: &mut State, change: impl Fn(&mut Settings)) -> bool {
     saved
 }
 
-/// Spawns `duskshift.exe --settings` and lets it take the foreground.
 /// Set while an update check runs, so checks (and their dialogs) never overlap.
 static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -544,6 +543,7 @@ fn start_check(manual: bool, delay: std::time::Duration) {
     });
 }
 
+/// Spawns `duskshift.exe --settings` and lets it take the foreground.
 fn open_settings(hwnd: HWND) {
     let Ok(exe) = std::env::current_exe() else { return balloon(hwnd, "Couldn't open settings.") };
     match std::process::Command::new(exe).arg("--settings").spawn() {

@@ -335,11 +335,17 @@ fn notes_text(body: &str) -> String {
 /// reports errors and "up to date", and still offers a skipped version.
 pub fn check(manual: bool) {
     let path = settings::default_path();
-    let (loaded, _) = settings::load(&path);
+    remove_old_setups(&std::env::temp_dir());
+    // Read without settings::load: that renames a broken file, and the tray wouldn't know.
+    let updates = read_updates(&path);
+    if !manual && !updates.as_ref().is_some_and(|u| u.auto_check) {
+        return; // turned off since the tray started, or the file can't be read right now
+    }
+    let skipped = updates.as_ref().and_then(|u| u.skipped.clone());
     let local = env!("CARGO_PKG_VERSION");
     let fetched = get(API).and_then(|b| parse_release(&String::from_utf8_lossy(&b)));
     let failed = fetched.is_none();
-    let rel = match offer(fetched, local, loaded.updates.skipped.as_deref(), manual, installed()) {
+    let rel = match offer(fetched, local, skipped.as_deref(), manual, installed()) {
         Offer::None if manual && failed => {
             return notice("Couldn't check for updates", "Check your internet connection and try again.");
         }
@@ -369,14 +375,41 @@ pub fn check(manual: bool) {
         },
         &mut ctx,
     );
+    if skip_wanted(pressed, skip, install_now) && updates.is_some() {
+        let v = r.version.clone();
+        let _ = settings::edit(&path, &settings::Settings::default(), |s| s.updates.skipped = Some(v));
+    }
     match (pressed, &rel) {
         (MAIN, Offer::Page(r)) => open(&r.page),
         (MAIN, Offer::Install(r)) => install(r),
-        _ if skip => {
-            let v = r.version.clone();
-            let _ = settings::edit(&path, &loaded, |s| s.updates.skipped = Some(v));
-        }
         _ => {}
+    }
+}
+
+/// The `[updates]` part of the settings file, read without side effects. A missing file gives
+/// the defaults; a file that doesn't parse gives `None`.
+fn read_updates(path: &std::path::Path) -> Option<settings::Updates> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<settings::Settings>(&text).ok().map(|s| s.updates),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(settings::Updates::default()),
+        Err(_) => None,
+    }
+}
+
+/// "Don't remind me" counts however the dialog closed, except when the user chose to install
+/// that very version.
+fn skip_wanted(pressed: i32, checked: bool, install_now: bool) -> bool {
+    checked && !(pressed == MAIN && install_now)
+}
+
+/// Deletes setups an earlier update downloaded (they can't delete themselves while running).
+fn remove_old_setups(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("DuskShift-Setup-") && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -412,8 +445,14 @@ fn install(r: &Release) {
         dialog(Dlg { main: "Download failed", content, buttons: &[(LATER, "OK")], ..Default::default() }, &mut ctx);
         return;
     }
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(dest.as_os_str()), w!("/SILENT /SUPPRESSMSGBOXES /NORESTART"), PCWSTR::null(), SW_SHOWNORMAL);
+    let started = unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(dest.as_os_str()), w!("/SILENT /SUPPRESSMSGBOXES /NORESTART"), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if started.0 as isize <= 32 {
+        // Blocked (antivirus, policy) or cancelled at a prompt: say so instead of doing nothing.
+        let mut ctx = Ctx { page: r.page.clone(), ..Default::default() };
+        let content = "Windows didn't start the installer. Get the setup from the <a href=\"x\">release page</a> instead.";
+        dialog(Dlg { main: "Couldn't start the update", content, buttons: &[(LATER, "OK")], ..Default::default() }, &mut ctx);
     }
 }
 
@@ -475,6 +514,47 @@ mod tests {
         assert_eq!(notes_text(""), "");
         let long = "- a\n".repeat(1000);
         assert!(notes_text(&long).chars().count() <= 1001, "capped, with an ellipsis");
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("duskshift-update-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reading_update_settings_never_moves_a_broken_file() {
+        let dir = tmp("read");
+        let p = dir.join("settings.toml");
+        std::fs::write(&p, "mode = \"manual\n[updates]\nauto_check = false\n").unwrap(); // typo: unclosed quote
+        assert_eq!(read_updates(&p), None);
+        assert!(p.exists() && !p.with_extension("toml.bak").exists(), "the user's file stays where it is");
+        std::fs::write(&p, "[updates]\nauto_check = false\nskipped = \"2.2.0\"\n").unwrap();
+        let u = read_updates(&p).unwrap();
+        assert!(!u.auto_check);
+        assert_eq!(u.skipped.as_deref(), Some("2.2.0"));
+        assert_eq!(read_updates(&dir.join("missing.toml")), Some(settings::Updates::default()));
+    }
+
+    #[test]
+    fn skip_is_saved_unless_updating_now() {
+        assert!(skip_wanted(LATER, true, true));
+        assert!(skip_wanted(IDCANCEL.0, true, true), "closed with the box ticked");
+        assert!(skip_wanted(MAIN, true, false), "portable: opened the page, still asked not to be reminded");
+        assert!(!skip_wanted(MAIN, true, true), "installing it: nothing to skip");
+        assert!(!skip_wanted(LATER, false, true));
+    }
+
+    #[test]
+    fn old_setups_are_removed() {
+        let dir = tmp("setups");
+        for f in ["DuskShift-Setup-2.1.1.exe", "DuskShift-Setup-2.2.0.exe", "other.exe"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        remove_old_setups(&dir);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["other.exe"]);
     }
 
     #[test]
