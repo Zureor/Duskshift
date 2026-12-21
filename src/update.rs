@@ -4,11 +4,15 @@ use crate::settings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::BOOL;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{IDCANCEL, SW_SHOWNORMAL, SendMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetSystemMetrics, HICON, ICON_SMALL, IDCANCEL, SM_CXICON, SM_CXSMICON, SW_SHOWNORMAL, SendMessageW, WM_SETICON,
+};
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 const API: &str = "https://api.github.com/repos/Zureor/Duskshift/releases/latest";
@@ -16,7 +20,6 @@ const UNINSTALL_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6C2B1E0A-5D7F-4E2B-9A61-3F0D8C4B7E15}_is1");
 const MAIN: i32 = 100;
 const LATER: i32 = 101;
-const SKIP: i32 = 102;
 const DONE: i32 = 103;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +29,8 @@ pub struct Release {
     pub page: String,
     /// The setup file, if the release has one.
     pub setup: Option<Asset>,
+    /// Release notes as plain text.
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,7 +59,8 @@ pub fn parse_release(json: &str) -> Option<Release> {
             Some(Asset { url: x["browser_download_url"].as_str()?.to_string(), size: x["size"].as_u64()? })
         })
     });
-    Some(Release { version, page, setup })
+    let notes = notes_text(v["body"].as_str().unwrap_or(""));
+    Some(Release { version, page, setup, notes })
 }
 
 fn triple(v: &str) -> Option<(u32, u32, u32)> {
@@ -194,19 +200,26 @@ fn open(url: &str) {
 }
 
 /// Shared with the dialog callback through `lpCallbackData`.
+#[derive(Default)]
 struct Ctx {
     page: String,
+    /// Download size; 0 for dialogs without a progress bar.
     size: u64,
     got: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
+    /// Title-bar icon, set once the dialog exists.
+    small_icon: HICON,
 }
 
 unsafe extern "system" fn callback(hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARAM, data: isize) -> HRESULT {
     let ctx = unsafe { &*(data as *const Ctx) };
     match TASKDIALOG_NOTIFICATIONS(msg as i32) {
         TDN_HYPERLINK_CLICKED => open(&ctx.page),
-        TDN_CREATED if ctx.size > 0 => unsafe {
-            SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_RANGE.0 as u32, None, Some(LPARAM(1000 << 16)));
+        TDN_CREATED => unsafe {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ctx.small_icon.0 as isize)));
+            if ctx.size > 0 {
+                SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_RANGE.0 as u32, None, Some(LPARAM(1000 << 16)));
+            }
         },
         TDN_TIMER if ctx.size > 0 => unsafe {
             let pos = ctx.got.load(Ordering::Relaxed).min(ctx.size) * 1000 / ctx.size;
@@ -220,40 +233,102 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARA
     S_OK
 }
 
-/// Shows a task dialog and returns the id of the button pressed (IDCANCEL if closed).
-fn dialog(main: &str, content: &str, buttons: &[(i32, &str)], ctx: &Ctx, progress: bool) -> i32 {
-    let main = HSTRING::from(main);
-    let content = HSTRING::from(content);
-    let labels: Vec<HSTRING> = buttons.iter().map(|b| HSTRING::from(b.1)).collect();
-    let btns: Vec<TASKDIALOG_BUTTON> = buttons
+/// What one dialog shows. Buttons are (id, label), the first is the default.
+#[derive(Default)]
+struct Dlg<'a> {
+    main: &'a str,
+    content: &'a str,
+    buttons: &'a [(i32, &'a str)],
+    /// Checkbox text, if the dialog has one.
+    verify: Option<&'a str>,
+    /// Release notes shown under a "What's new" expander, with a link to the full page.
+    notes: &'a str,
+    progress: bool,
+}
+
+/// The app's own icon (resource 1, embedded by build.rs) at a given size.
+fn app_icon(size: i32) -> HICON {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        LoadIconWithScaleDown(Some(hinst.into()), PCWSTR(1 as _), size, size).unwrap_or_default()
+    }
+}
+
+/// Shows a task dialog. Returns the id of the button pressed (IDCANCEL if closed) and whether
+/// the checkbox was ticked.
+fn dialog(d: Dlg, ctx: &mut Ctx) -> (i32, bool) {
+    let text = |s: &str| HSTRING::from(s);
+    let (main, content, verify) = (text(d.main), text(d.content), text(d.verify.unwrap_or("")));
+    let notes = text(&if d.notes.is_empty() { String::new() } else { format!("{}\n\n<a href=\"x\">Full release notes</a>", d.notes) });
+    let labels: Vec<HSTRING> = d.buttons.iter().map(|b| text(b.1)).collect();
+    let btns: Vec<TASKDIALOG_BUTTON> = d
+        .buttons
         .iter()
         .zip(&labels)
         .map(|(b, l)| TASKDIALOG_BUTTON { nButtonID: b.0, pszButtonText: PCWSTR(l.as_ptr()) })
         .collect();
-    let footer = HSTRING::from(if ctx.page.is_empty() { String::new() } else { "<a href=\"x\">See what's new</a>".to_string() });
-    let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_ENABLE_HYPERLINKS;
-    if progress {
+    let opt = |h: &HSTRING| if h.is_empty() { PCWSTR::null() } else { PCWSTR(h.as_ptr()) };
+    let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_ENABLE_HYPERLINKS | TDF_USE_HICON_MAIN;
+    if d.progress {
         flags |= TDF_SHOW_PROGRESS_BAR | TDF_CALLBACK_TIMER;
     }
+    let (big, small) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CXSMICON)) };
+    let main_icon = app_icon(big);
+    ctx.small_icon = app_icon(small);
     let cfg = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         dwFlags: flags,
-        dwCommonButtons: if progress { TDCBF_CANCEL_BUTTON } else { TASKDIALOG_COMMON_BUTTON_FLAGS(0) },
+        dwCommonButtons: if d.progress { TDCBF_CANCEL_BUTTON } else { TASKDIALOG_COMMON_BUTTON_FLAGS(0) },
         pszWindowTitle: w!("DuskShift"),
-        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_INFORMATION_ICON },
+        Anonymous1: TASKDIALOGCONFIG_0 { hMainIcon: main_icon },
         pszMainInstruction: PCWSTR(main.as_ptr()),
-        pszContent: PCWSTR(content.as_ptr()),
+        pszContent: opt(&content),
         cButtons: btns.len() as u32,
         pButtons: btns.as_ptr(),
-        nDefaultButton: buttons.first().map_or(0, |b| b.0),
-        pszFooter: PCWSTR(footer.as_ptr()),
+        nDefaultButton: d.buttons.first().map_or(0, |b| b.0),
+        pszVerificationText: opt(&verify),
+        pszExpandedInformation: opt(&notes),
+        pszCollapsedControlText: w!("What's new"),
+        pszExpandedControlText: w!("Hide what's new"),
         pfCallback: Some(callback),
         lpCallbackData: ctx as *const Ctx as isize,
         ..Default::default()
     };
-    let mut pressed = IDCANCEL.0;
-    let _ = unsafe { TaskDialogIndirect(&cfg, Some(&mut pressed), None, None) };
-    pressed
+    let (mut pressed, mut checked) = (IDCANCEL.0, BOOL(0));
+    let _ = unsafe { TaskDialogIndirect(&cfg, Some(&mut pressed), None, Some(&mut checked)) };
+    unsafe {
+        let _ = DestroyIcon(main_icon);
+        let _ = DestroyIcon(ctx.small_icon);
+    }
+    (pressed, checked.as_bool())
+}
+
+fn notice(main: &str, content: &str) {
+    dialog(Dlg { main, content, buttons: &[(LATER, "OK")], ..Default::default() }, &mut Ctx::default());
+}
+
+/// Release notes as plain text: headings and bullets kept, markdown marks dropped, the
+/// "Downloads" section and anything after it left out (the dialog's buttons cover that).
+fn notes_text(body: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines().map(str::trim_end) {
+        let l = line.replace("**", "").replace('`', "");
+        if let Some(h) = l.strip_prefix("#").map(|h| h.trim_start_matches('#').trim()) {
+            if h.eq_ignore_ascii_case("downloads") {
+                break;
+            }
+            out.push(h.to_string());
+        } else if let Some(b) = l.strip_prefix("- ").or(l.strip_prefix("* ")) {
+            out.push(format!("\u{2022} {b}"));
+        } else if !l.trim().is_empty() && !l.starts_with('>') {
+            out.push(l);
+        }
+    }
+    let text = out.join("\n");
+    match text.char_indices().nth(1000) {
+        Some((i, _)) => format!("{}\u{2026}", &text[..i]),
+        None => text,
+    }
 }
 
 /// Runs one check, blocking (call it on its own thread). `manual` comes from the tray menu: it
@@ -264,36 +339,43 @@ pub fn check(manual: bool) {
     let local = env!("CARGO_PKG_VERSION");
     let fetched = get(API).and_then(|b| parse_release(&String::from_utf8_lossy(&b)));
     let failed = fetched.is_none();
-    let none = Ctx { page: String::new(), size: 0, got: Default::default(), done: Default::default() };
     let rel = match offer(fetched, local, loaded.updates.skipped.as_deref(), manual, installed()) {
         Offer::None if manual && failed => {
-            dialog("Couldn't check for updates", "Check your internet connection and try again.", &[(LATER, "OK")], &none, false);
-            return;
+            return notice("Couldn't check for updates", "Check your internet connection and try again.");
         }
-        Offer::None if manual => {
-            dialog(&format!("DuskShift is up to date ({local})"), "", &[(LATER, "OK")], &none, false);
-            return;
-        }
+        Offer::None if manual => return notice("DuskShift is up to date", &format!("You have the latest version, {local}.")),
         Offer::None => return,
         o => o,
     };
     let (Offer::Install(r) | Offer::Page(r)) = &rel else { return };
-    let ctx = Ctx { page: r.page.clone(), ..none };
-    let first = if matches!(rel, Offer::Install(_)) { "Update now" } else { "Open download page" };
-    let pressed = dialog(
-        &format!("DuskShift {} is available", r.version),
-        &format!("You have {local}."),
-        &[(MAIN, first), (LATER, "Later"), (SKIP, "Skip this version")],
-        &ctx,
-        false,
+    let install_now = matches!(rel, Offer::Install(_));
+    let (main, content) = if install_now {
+        (format!("DuskShift {} is ready", r.version), format!("You have {local}. Updating takes a few seconds and keeps your settings."))
+    } else {
+        (
+            format!("DuskShift {} is available", r.version),
+            format!("You have {local}. Download the new duskshift.exe and use it in place of this one. Your settings stay as they are."),
+        )
+    };
+    let mut ctx = Ctx { page: r.page.clone(), ..Default::default() };
+    let (pressed, skip) = dialog(
+        Dlg {
+            main: &main,
+            content: &content,
+            buttons: &[(MAIN, if install_now { "Update now" } else { "Open download page" }), (LATER, "Later")],
+            verify: Some("Don't remind me about this version"),
+            notes: &r.notes,
+            progress: false,
+        },
+        &mut ctx,
     );
     match (pressed, &rel) {
-        (SKIP, _) => {
+        (MAIN, Offer::Page(r)) => open(&r.page),
+        (MAIN, Offer::Install(r)) => install(r),
+        _ if skip => {
             let v = r.version.clone();
             let _ = settings::edit(&path, &loaded, |s| s.updates.skipped = Some(v));
         }
-        (MAIN, Offer::Page(r)) => open(&r.page),
-        (MAIN, Offer::Install(r)) => install(r),
         _ => {}
     }
 }
@@ -303,7 +385,7 @@ pub fn check(manual: bool) {
 fn install(r: &Release) {
     let Some(setup) = &r.setup else { return };
     let dest = std::env::temp_dir().join(format!("DuskShift-Setup-{}.exe", r.version));
-    let ctx = Ctx { page: r.page.clone(), size: setup.size, got: Default::default(), done: Default::default() };
+    let mut ctx = Ctx { page: r.page.clone(), size: setup.size, ..Default::default() };
     let cancel = Arc::new(AtomicBool::new(false));
     let worker = {
         let (url, size, dest, got, done, cancel) =
@@ -314,7 +396,8 @@ fn install(r: &Release) {
             ok
         })
     };
-    let pressed = dialog(&format!("Downloading DuskShift {}", r.version), "", &[], &ctx, true);
+    let main = format!("Downloading DuskShift {}", r.version);
+    let (pressed, _) = dialog(Dlg { main: &main, progress: true, ..Default::default() }, &mut ctx);
     if pressed != DONE {
         cancel.store(true, Ordering::Relaxed);
     }
@@ -324,8 +407,9 @@ fn install(r: &Release) {
         return;
     }
     if !ok {
-        let none = Ctx { size: 0, ..ctx };
-        dialog("Download failed", "Try again later, or get the setup from the release page.", &[(LATER, "OK")], &none, false);
+        let mut ctx = Ctx { page: r.page.clone(), ..Default::default() };
+        let content = "Try again later, or get the setup from the <a href=\"x\">release page</a>.";
+        dialog(Dlg { main: "Download failed", content, buttons: &[(LATER, "OK")], ..Default::default() }, &mut ctx);
         return;
     }
     unsafe {
@@ -368,7 +452,7 @@ mod tests {
         assert!(!newer("3.0", "2.1.1"));
     }
 
-    const JSON: &str = r#"{"tag_name":"v2.2.0","html_url":"https://github.com/Zureor/Duskshift/releases/tag/v2.2.0",
+    const JSON: &str = r#"{"tag_name":"v2.2.0","html_url":"https://github.com/Zureor/Duskshift/releases/tag/v2.2.0","body":"- Faster.",
         "assets":[{"name":"duskshift.exe","browser_download_url":"https://x/duskshift.exe","size":9},
                   {"name":"DuskShift-Setup-2.2.0.exe","browser_download_url":"https://x/setup.exe","size":1234}]}"#;
 
@@ -378,9 +462,19 @@ mod tests {
         assert_eq!(r.version, "2.2.0");
         assert_eq!(r.page, "https://github.com/Zureor/Duskshift/releases/tag/v2.2.0");
         assert_eq!(r.setup, Some(Asset { url: "https://x/setup.exe".into(), size: 1234 }));
+        assert_eq!(r.notes, "\u{2022} Faster.");
         let bare = parse_release(r#"{"tag_name":"v2.2.0","html_url":"p","assets":[]}"#).unwrap();
         assert_eq!(bare.setup, None);
         assert_eq!(parse_release("not json"), None);
+    }
+
+    #[test]
+    fn notes_are_plain_text_without_the_downloads_section() {
+        let body = "## Fixed\r\n- **Settings could be lost.** Now fixed.\r\n\r\n## Downloads\r\n- **x.exe**: setup\r\n\r\n> not signed";
+        assert_eq!(notes_text(body), "Fixed\n\u{2022} Settings could be lost. Now fixed.");
+        assert_eq!(notes_text(""), "");
+        let long = "- a\n".repeat(1000);
+        assert!(notes_text(&long).chars().count() <= 1001, "capped, with an ellipsis");
     }
 
     #[test]
