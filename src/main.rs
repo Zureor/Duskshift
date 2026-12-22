@@ -16,6 +16,13 @@ fn main() {
     if std::env::args().any(|a| a == "--restore-on-the-go") {
         return restore_on_the_go(); // used by the uninstaller
     }
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == switch::FADE_ARG) {
+        if let Some(path) = args.next() {
+            switch::fade(path.as_ref()); // used by the tray, so a crash in there can't take it down
+        }
+        return;
+    }
     tray::run();
 }
 
